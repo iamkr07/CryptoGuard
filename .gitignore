@@ -1,0 +1,43 @@
+# Python bytecode and test/type-checker caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.pyre/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Python virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Node.js dependencies and generated output
+node_modules/
+out/
+dist/
+build/
+*.vsix
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# VS Code test runner output
+.vscode-test/
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+
+# Operating-system files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
