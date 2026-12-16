@@ -2,6 +2,11 @@ import ast
 import re
 from collections import Counter
 
+try:
+    from .mlkem_scanner import scan_mlkem_code
+except ImportError:
+    from mlkem_scanner import scan_mlkem_code
+
 
 WEAK_CRYPTO_RULES_BY_API = {
     "hashlib.md5": ("CG003", "MD5", "MD5 hash usage"),
@@ -488,6 +493,7 @@ def scan_code(source_code):
     findings.extend(find_encryption_mac_key_reuse_findings(tree))
     findings.extend(find_rsa_ecc_misuse_findings(tree))
     findings.extend(find_api_misuse_findings(tree))
+    findings.extend(scan_mlkem_code(source_code))
 
     return findings
 

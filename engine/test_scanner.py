@@ -461,6 +461,70 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertTrue(check_cbc(findings), "CBC security checks failed")
 
+    def test_scan_code_includes_mlkem_recognition_findings_once(self):
+        source_code = '''
+import mlkem as kem
+keypair = kem.keygen(parameter_set="ML-KEM-768")
+encapsulation = kem.encaps(keypair.public_key)
+secret = kem.decaps(keypair.private_key, encapsulation.ciphertext)
+'''
+        findings = scan_code(source_code)
+        mlkem_findings = [
+            finding
+            for finding in findings
+            if finding.get("rule_id") == "MLKEM001"
+        ]
+        self.assertEqual(len(mlkem_findings), 3)
+        self.assertEqual(
+            [finding.get("operation") for finding in mlkem_findings],
+            ["KeyGen", "Encaps", "Decaps"],
+        )
+        self.assertEqual(
+            [finding.get("parameter_set") for finding in mlkem_findings],
+            ["ML-KEM-768", None, None],
+        )
+        self.assertEqual(
+            [finding.get("line") for finding in mlkem_findings],
+            [3, 4, 5],
+        )
+        self.assertTrue(
+            all(
+                finding.get("severity") == "INFO"
+                and finding.get("status") == "recognized_api_usage"
+                and finding.get("fips203_assessment") == "not_assessed"
+                and finding.get("api")
+                and finding.get("evidence")
+                for finding in mlkem_findings
+            )
+        )
+        self.assertIn("ML-KEM-768", mlkem_findings[0]["evidence"])
+
+    def test_mlkem_integration_preserves_existing_rule_findings(self):
+        source_code = '''
+password = "example"
+from Crypto.Cipher import AES
+cipher = AES.new(key, AES.MODE_ECB)
+import mlkem
+result = mlkem.keygen("ML-KEM-512")
+'''
+        findings = scan_code(source_code)
+        self.assertEqual(
+            [
+                finding.get("rule_id")
+                for finding in findings
+                if finding.get("rule_id") in {"CG001", "CG002"}
+            ],
+            ["CG001", "CG002"],
+        )
+        self.assertEqual(
+            [
+                finding.get("parameter_set")
+                for finding in findings
+                if finding.get("rule_id") == "MLKEM001"
+            ],
+            ["ML-KEM-512"],
+        )
+
     def test_cg013_flags_the_existing_same_key_cbc_hmac_pattern(self):
         self.assert_cg013(
             cbc_test,

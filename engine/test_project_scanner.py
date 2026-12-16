@@ -83,6 +83,40 @@ class ProjectScannerTests(unittest.TestCase):
             and report.count("  Finding ") == 3
         )
 
+    def test_project_scan_includes_mlkem_findings_and_relative_path(self):
+        with TemporaryDirectory() as temporary_directory:
+            project_root = Path(temporary_directory)
+            source_file = project_root / "src" / "kem.py"
+            source_file.parent.mkdir(parents=True)
+            source_file.write_text(
+                "import mlkem as kem\n"
+                'keypair = kem.keygen(parameter_set="ML-KEM-1024")\n'
+                "secret = kem.decaps(keypair.private_key, ciphertext)\n",
+                encoding="utf-8",
+            )
+
+            result = scan_project(project_root)
+            report = format_project_report(result)
+
+        self.assertEqual(result["files_scanned"], 1)
+        self.assertEqual(len(result["findings"]), 2)
+        self.assertEqual(
+            [finding["file"] for finding in result["findings"]],
+            ["src/kem.py", "src/kem.py"],
+        )
+        self.assertEqual(
+            [finding["operation"] for finding in result["findings"]],
+            ["KeyGen", "Decaps"],
+        )
+        self.assertEqual(
+            [finding["parameter_set"] for finding in result["findings"]],
+            ["ML-KEM-1024", None],
+        )
+        self.assertIn("FILE: src/kem.py", report)
+        self.assertIn("ML-KEM-1024", report)
+        self.assertIn("Recognized ML-KEM KeyGen API usage", report)
+        self.assertIn("Recognized ML-KEM Decaps API usage", report)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
