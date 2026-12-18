@@ -3,8 +3,10 @@ import re
 from collections import Counter
 
 try:
+    from .audit_finding import redact_sensitive_text
     from .mlkem_scanner import scan_mlkem_code
 except ImportError:
+    from audit_finding import redact_sensitive_text
     from mlkem_scanner import scan_mlkem_code
 
 
@@ -249,12 +251,17 @@ def scan_code(source_code):
     gcm_encryptions = get_gcm_encryptions(tree)
 
     nonce_counts = Counter(
-        item["nonce"].id
+        (
+            item["scope_id"],
+            item["nonce_identity"],
+            item["key_identity"],
+        )
         for item in gcm_encryptions
-        if isinstance(item["nonce"], ast.Name)
+        if (
+            item["nonce_identity"] is not None
+            and item["key_identity"] is not None
+        )
     )
-
-    encryption_auth, decryption_auth = check_gcm_authentication(tree)
 
     for node in aes_calls:
         mode = get_aes_mode(node)
@@ -282,7 +289,7 @@ def scan_code(source_code):
         elif mode == "MODE_CBC":
 
             cipher_name = get_assignment_name(tree, node)
-            usage = get_cipher_usage(tree, cipher_name)
+            usage = get_cipher_usage(tree, cipher_name, node)
 
             # Skip decryption-only cipher initialisations.
             if usage == "decrypt_only":
@@ -309,15 +316,12 @@ def scan_code(source_code):
                         iv_length = resolved.args[0].value
                         iv_details["length"] = iv_length
 
-            hmac_generated = bool(get_hmac_calls(tree))
-
-            hmac_protects_data = (
-                hmac_protects_iv_and_ciphertext(tree, iv_node)
-                if iv_node is not None else False
-            )
-
-            hmac_verified = find_checked_hmac_verification(tree)
-            verification_before_decryption = check_decryption_order(tree)
+            (
+                hmac_generated,
+                hmac_protects_data,
+                hmac_verified,
+                verification_before_decryption,
+            ) = _cbc_authentication_observed(tree, node, iv_node)
 
             review_points = []
 
@@ -354,6 +358,24 @@ def scan_code(source_code):
 
             iv_reuse_points = potential_cbc_iv_reuse.get(id(node), [])
             iv_reuse_suspected = bool(iv_reuse_points)
+            instance_context = _cipher_instance_context(tree, node)
+            iv_binding = _name_binding_identity(
+                iv_node,
+                tree,
+                instance_context["parent_map"] if instance_context else None,
+            )
+            key_binding = _name_binding_identity(
+                get_cbc_key(node),
+                tree,
+                instance_context["parent_map"] if instance_context else None,
+            )
+            iv_reuse_status = (
+                "unresolved"
+                if iv_binding is None or key_binding is None
+                else "potential_reuse"
+                if iv_reuse_suspected
+                else "not_observed"
+            )
             review_points.extend(iv_reuse_points)
 
             severity = (
@@ -374,6 +396,7 @@ def scan_code(source_code):
                 "iv_reused": None,
                 "same_iv_variable_reused": iv_reuse_suspected,
                 "iv_reuse_suspected": iv_reuse_suspected,
+                "iv_reuse_status": iv_reuse_status,
 
                 "hmac_generated": hmac_generated,
                 "hmac_generation_observed": hmac_generated,
@@ -401,7 +424,7 @@ def scan_code(source_code):
         elif mode == "MODE_GCM":
 
             cipher_name = get_assignment_name(tree, node)
-            usage = get_cipher_usage(tree, cipher_name)
+            usage = get_cipher_usage(tree, cipher_name, node)
 
             # Do not create a second finding for a decryption-only cipher.
             if usage == "decrypt_only":
@@ -420,9 +443,43 @@ def scan_code(source_code):
                     nonce_node, assignments
                 )
 
+            context = _cipher_instance_context(tree, node)
+            nonce_identity = _name_binding_identity(
+                nonce_node,
+                tree,
+                context["parent_map"] if context else None,
+            )
+            key_node = get_cbc_key(node)
+            key_identity = _name_binding_identity(
+                key_node,
+                tree,
+                context["parent_map"] if context else None,
+            )
             nonce_reused = (
-                isinstance(nonce_node, ast.Name)
-                and nonce_counts[nonce_node.id] > 1
+                context is not None
+                and nonce_identity is not None
+                and key_identity is not None
+                and nonce_counts[(
+                    context["scope_id"],
+                    nonce_identity,
+                    key_identity,
+                )] > 1
+            )
+            nonce_reuse_status = (
+                "unresolved"
+                if (
+                    context is None
+                    or nonce_identity is None
+                    or key_identity is None
+                )
+                else "potential_reuse"
+                if nonce_reused
+                else "not_observed"
+            )
+
+            encryption_auth, decryption_auth = check_gcm_authentication(
+                tree,
+                node,
             )
 
             review_points = []
@@ -460,6 +517,7 @@ def scan_code(source_code):
                 "nonce_details": nonce_details,
                 "same_nonce_variable_reused": nonce_reused,
                 "nonce_reused": nonce_reused,
+                "nonce_reuse_status": nonce_reuse_status,
 
                 "encryption_authentication_observed": encryption_auth,
                 "decryption_authentication_observed": decryption_auth,
@@ -2409,7 +2467,7 @@ def cg002_reports_hardcoded_aes_parameter(
         return False
 
     cipher_name = get_assignment_name(tree, call)
-    if get_cipher_usage(tree, cipher_name) == "decrypt_only":
+    if get_cipher_usage(tree, cipher_name, call) == "decrypt_only":
         return False
 
     detail_name = "iv_details" if parameter == "iv" else "nonce_details"
@@ -2446,7 +2504,7 @@ def find_hardcoded_aes_iv_nonce_findings(
 
     for call in aes_calls:
         cipher_name = get_assignment_name(tree, call)
-        if get_cipher_usage(tree, cipher_name) == "decrypt_only":
+        if get_cipher_usage(tree, cipher_name, call) == "decrypt_only":
             continue
 
         mode = get_imported_aes_mode(call, bindings, assignments)
@@ -3016,24 +3074,200 @@ def get_assignment_name(tree, call_node):
     return None
 
 
-def get_cipher_usage(tree, cipher_name):
+def _source_position(node):
+    return node.lineno, node.col_offset
+
+
+def _cipher_instance_context(tree, cipher_call):
+    cipher_name = get_assignment_name(tree, cipher_call)
+    if cipher_name is None:
+        return None
+
+    parent_map = get_ast_parent_map(tree)
+    scope_id = get_lexical_scope_id(cipher_call, parent_map, tree)
+    start = _source_position(cipher_call)
+    end = None
+
+    for node in ast.walk(tree):
+        if not isinstance(
+            node,
+            (ast.Assign, ast.AnnAssign, ast.NamedExpr),
+        ):
+            continue
+        if getattr(node, "value", None) is cipher_call:
+            continue
+        targets = (
+            node.targets
+            if isinstance(node, ast.Assign)
+            else (node.target,)
+        )
+        if not any(
+            cipher_name in get_assignment_target_names(target)
+            for target in targets
+        ):
+            continue
+        if get_lexical_scope_id(node, parent_map, tree) != scope_id:
+            continue
+        position = _source_position(node)
+        if position > start and (end is None or position < end):
+            end = position
+
+    return {
+        "name": cipher_name,
+        "scope_id": scope_id,
+        "start": start,
+        "end": end,
+        "parent_map": parent_map,
+    }
+
+
+def _cipher_instance_calls(tree, context, method_names=None):
+    if context is None:
+        return []
+    calls = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(
+            node.func,
+            ast.Attribute,
+        ):
+            continue
+        receiver = node.func.value
+        if not isinstance(receiver, ast.Name):
+            continue
+        if receiver.id != context["name"]:
+            continue
+        if method_names and node.func.attr not in method_names:
+            continue
+        if get_lexical_scope_id(
+            node,
+            context["parent_map"],
+            tree,
+        ) != context["scope_id"]:
+            continue
+        position = _source_position(node)
+        if position <= context["start"]:
+            continue
+        if context["end"] is not None and position >= context["end"]:
+            continue
+        calls.append(node)
+    return sorted(calls, key=_source_position)
+
+
+_INSTANCE_CONTROL_FLOW = (
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.Try,
+    ast.With,
+    ast.AsyncWith,
+) + ((ast.Match,) if hasattr(ast, "Match") else ())
+
+
+def _name_binding_identity(node, tree, parent_map=None):
+    if not isinstance(node, ast.Name):
+        return None
+    parent_map = parent_map or get_ast_parent_map(tree)
+    scope_id = get_lexical_scope_id(node, parent_map, tree)
+    position = _source_position(node)
+    assignments = []
+    for assignment in ast.walk(tree):
+        if not isinstance(
+            assignment,
+            (ast.Assign, ast.AnnAssign, ast.NamedExpr),
+        ):
+            continue
+        targets = (
+            assignment.targets
+            if isinstance(assignment, ast.Assign)
+            else (assignment.target,)
+        )
+        if not any(
+            node.id in get_assignment_target_names(target)
+            for target in targets
+        ):
+            continue
+        if get_lexical_scope_id(
+            assignment,
+            parent_map,
+            tree,
+        ) != scope_id:
+            continue
+
+        current = parent_map.get(id(assignment))
+        while current is not None and id(current) != scope_id:
+            if isinstance(current, _INSTANCE_CONTROL_FLOW):
+                return None
+            current = parent_map.get(id(current))
+        assignment_position = _source_position(assignment)
+        if assignment_position < position:
+            assignments.append((assignment_position, assignment))
+
+    if assignments:
+        return scope_id, id(max(assignments, key=lambda item: item[0])[1])
+
+    current = parent_map.get(id(node))
+    while current is not None:
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            parameters = list(current.args.posonlyargs)
+            parameters.extend(current.args.args)
+            parameters.extend(current.args.kwonlyargs)
+            if current.args.vararg is not None:
+                parameters.append(current.args.vararg)
+            if current.args.kwarg is not None:
+                parameters.append(current.args.kwarg)
+            if any(parameter.arg == node.id for parameter in parameters):
+                return scope_id, "parameter", node.id
+            break
+        if isinstance(current, ast.ClassDef):
+            break
+        current = parent_map.get(id(current))
+    return scope_id, "symbol", node.id
+
+
+def _assigned_bindings(tree, call):
+    bindings = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and node.value is call:
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and node.value is call:
+            targets = (node.target,)
+        else:
+            continue
+        for target in targets:
+            for name in get_assignment_target_names(target):
+                bindings[name] = id(node)
+    return bindings
+
+
+def _name_nodes(node):
+    return [
+        child for child in ast.walk(node)
+        if isinstance(child, ast.Name)
+    ]
+
+
+def get_cipher_usage(tree, cipher_name, cipher_node=None):
     if cipher_name is None:
         return "unknown"
 
-    methods = set()
-
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-
-        if not isinstance(node.func, ast.Attribute):
-            continue
-
-        if not isinstance(node.func.value, ast.Name):
-            continue
-
-        if node.func.value.id == cipher_name:
-            methods.add(node.func.attr)
+    if cipher_node is not None:
+        context = _cipher_instance_context(tree, cipher_node)
+        methods = {
+            node.func.attr
+            for node in _cipher_instance_calls(tree, context)
+        }
+    else:
+        methods = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if not isinstance(node.func, ast.Attribute):
+                continue
+            if not isinstance(node.func.value, ast.Name):
+                continue
+            if node.func.value.id == cipher_name:
+                methods.add(node.func.attr)
 
     if methods.intersection({"encrypt", "encrypt_and_digest"}):
         return "encrypt"
@@ -3046,13 +3280,14 @@ def get_cipher_usage(tree, cipher_name):
 
 def find_cbc_iv_reuse(tree):
     encryptions = []
+    parent_map = get_ast_parent_map(tree)
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or get_aes_mode(node) != "MODE_CBC":
             continue
 
         cipher_name = get_assignment_name(tree, node)
-        if get_cipher_usage(tree, cipher_name) == "decrypt_only":
+        if get_cipher_usage(tree, cipher_name, node) == "decrypt_only":
             continue
 
         iv_node = get_cbc_iv(node)
@@ -3060,20 +3295,41 @@ def find_cbc_iv_reuse(tree):
             continue
 
         key_node = get_cbc_key(node)
-        key_name = key_node.id if isinstance(key_node, ast.Name) else None
-        encryptions.append((node, iv_node.id, key_name))
+        iv_identity = _name_binding_identity(node=iv_node, tree=tree, parent_map=parent_map)
+        key_identity = _name_binding_identity(node=key_node, tree=tree, parent_map=parent_map)
+        context = _cipher_instance_context(tree, node)
+        if (
+            iv_identity is None
+            or key_identity is None
+            or context is None
+        ):
+            continue
+        encryptions.append((
+            node,
+            iv_node.id,
+            key_node.id if isinstance(key_node, ast.Name) else None,
+            context["scope_id"],
+            iv_identity,
+            key_identity,
+        ))
 
     reuse_points = {}
 
-    for index, (first_node, first_iv, first_key) in enumerate(encryptions):
-        for second_node, second_iv, second_key in encryptions[index + 1:]:
-            if first_iv != second_iv:
-                continue
-
+    for index, first in enumerate(encryptions):
+        first_node, first_iv, first_key, first_scope, first_iv_id, first_key_id = first
+        for second in encryptions[index + 1:]:
+            (
+                second_node,
+                _,
+                second_key,
+                second_scope,
+                second_iv_id,
+                second_key_id,
+            ) = second
             if (
-                first_key is not None
-                and second_key is not None
-                and first_key != second_key
+                first_scope != second_scope
+                or first_iv_id != second_iv_id
+                or first_key_id != second_key_id
             ):
                 continue
 
@@ -3083,8 +3339,6 @@ def find_cbc_iv_reuse(tree):
             )
             if first_key is not None and first_key == second_key:
                 message += f" with key identifier '{first_key}'"
-            else:
-                message += "; key identifiers could not be fully compared"
             message += "; static analysis cannot prove runtime reuse."
 
             reuse_points.setdefault(id(first_node), []).append(message)
@@ -3240,7 +3494,7 @@ def find_encryption_mac_key_reuse_findings(tree):
         if not isinstance(call, ast.Call) or get_aes_mode(call) != "MODE_CBC":
             continue
         cipher_name = get_assignment_name(tree, call)
-        if get_cipher_usage(tree, cipher_name) == "decrypt_only":
+        if get_cipher_usage(tree, cipher_name, call) == "decrypt_only":
             continue
 
         key_node = get_cbc_key(call)
@@ -3363,6 +3617,140 @@ def hmac_protects_iv_and_ciphertext(tree, iv_node):
     return False
 
 
+def _hmac_digest_bindings(tree, hmac_call):
+    bindings = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or get_call_name(node) != "digest":
+            continue
+        if not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.value is not hmac_call:
+            continue
+        bindings.update(_assigned_bindings(tree, node))
+    return bindings
+
+
+def _checked_compare_calls(tree, bindings, scope_id, parent_map):
+    checked = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If):
+            continue
+        if get_lexical_scope_id(node, parent_map, tree) != scope_id:
+            continue
+        for call in ast.walk(node.test):
+            if not isinstance(call, ast.Call):
+                continue
+            if get_call_name(call) != "compare_digest":
+                continue
+            if any(
+                (name.id, _name_binding_identity(name, tree, parent_map))
+                in {
+                    (bound_name, (scope_id, binding_id))
+                    for bound_name, binding_id in bindings.items()
+                }
+                for argument in call.args
+                for name in _name_nodes(argument)
+            ):
+                checked.append(call)
+    return checked
+
+
+def _cbc_authentication_observed(tree, cipher_node, iv_node):
+    context = _cipher_instance_context(tree, cipher_node)
+    if context is None:
+        return False, False, False, False
+
+    parent_map = context["parent_map"]
+    ciphertext_bindings = _assigned_bindings_for_methods(
+        tree,
+        context,
+        {"encrypt"},
+    )
+    if not ciphertext_bindings:
+        return False, False, False, False
+
+    ciphertext_ids = {
+        (name, (context["scope_id"], binding_id))
+        for name, binding_id in ciphertext_bindings
+    }
+    iv_identity = _name_binding_identity(iv_node, tree, parent_map)
+    hmac_generated = False
+    hmac_protects = False
+    hmac_verified = False
+    verification_before_decryption = False
+
+    for hmac_call in get_hmac_calls(tree):
+        if get_lexical_scope_id(
+            hmac_call,
+            parent_map,
+            tree,
+        ) != context["scope_id"]:
+            continue
+        if len(hmac_call.args) < 2:
+            continue
+        message = hmac_call.args[1]
+        message_names = _name_nodes(message)
+        protects_ciphertext = any(
+            (name.id, _name_binding_identity(name, tree, parent_map))
+            in ciphertext_ids
+            for name in message_names
+        )
+        if not protects_ciphertext:
+            continue
+        hmac_generated = True
+        protects_iv = (
+            iv_identity is not None
+            and any(
+                _name_binding_identity(name, tree, parent_map)
+                == iv_identity
+                for name in message_names
+            )
+        )
+        hmac_protects = hmac_protects or protects_iv
+
+        hmac_bindings = _hmac_digest_bindings(tree, hmac_call)
+        if not hmac_bindings:
+            continue
+        comparison_calls = _checked_compare_calls(
+            tree,
+            hmac_bindings,
+            context["scope_id"],
+            parent_map,
+        )
+        if not comparison_calls:
+            continue
+        hmac_verified = True
+
+        for comparison in comparison_calls:
+            comparison_position = _source_position(comparison)
+            for decrypt_call in ast.walk(tree):
+                if (
+                    not isinstance(decrypt_call, ast.Call)
+                    or get_call_name(decrypt_call) != "decrypt"
+                    or get_lexical_scope_id(
+                        decrypt_call,
+                        parent_map,
+                        tree,
+                    ) != context["scope_id"]
+                    or _source_position(decrypt_call) <= comparison_position
+                ):
+                    continue
+                if any(
+                    (name.id, _name_binding_identity(name, tree, parent_map))
+                    in ciphertext_ids
+                    for argument in decrypt_call.args
+                    for name in _name_nodes(argument)
+                ):
+                    verification_before_decryption = True
+
+    return (
+        hmac_generated,
+        hmac_protects,
+        hmac_verified,
+        verification_before_decryption,
+    )
+
+
 def find_checked_hmac_verification(tree):
     for node in ast.walk(tree):
         if not isinstance(node, ast.If):
@@ -3399,45 +3787,113 @@ def check_decryption_order(tree):
 # GCM ANALYSIS HELPERS
 # ============================================================
 
+def _assigned_bindings_for_methods(tree, context, method_names):
+    bindings = set()
+    for call in _cipher_instance_calls(tree, context, method_names):
+        bindings.update(_assigned_bindings(tree, call).items())
+    return bindings
+
+
 def get_gcm_encryptions(tree):
     encryptions = []
+    parent_map = get_ast_parent_map(tree)
 
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Assign):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
             continue
 
-        if not isinstance(node.value, ast.Call):
+        cipher_call = node.value
+        if not isinstance(cipher_call, ast.Call):
             continue
 
-        if get_aes_mode(node.value) != "MODE_GCM":
+        if get_aes_mode(cipher_call) != "MODE_GCM":
             continue
 
-        for target in node.targets:
-            if not isinstance(target, ast.Name):
-                continue
-
-            cipher_name = target.id
-
-            for child in ast.walk(tree):
-                if not isinstance(child, ast.Call):
-                    continue
-
-                if get_call_name(child) != "encrypt_and_digest":
-                    continue
-
-                if isinstance(child.func, ast.Attribute):
-                    if isinstance(child.func.value, ast.Name):
-                        if child.func.value.id == cipher_name:
-                            encryptions.append({
-                                "cipher": cipher_name,
-                                "nonce": get_gcm_nonce(node.value),
-                                "line": node.lineno,
-                            })
+        context = _cipher_instance_context(tree, cipher_call)
+        if context is None:
+            continue
+        nonce_node = get_gcm_nonce(cipher_call)
+        key_node = get_cbc_key(cipher_call)
+        nonce_identity = _name_binding_identity(
+            nonce_node,
+            tree,
+            parent_map,
+        )
+        key_identity = _name_binding_identity(
+            key_node,
+            tree,
+            parent_map,
+        )
+        for encryption_call in _cipher_instance_calls(
+            tree,
+            context,
+            {"encrypt_and_digest"},
+        ):
+            encryptions.append({
+                "cipher": context["name"],
+                "cipher_call": cipher_call,
+                "nonce": nonce_node,
+                "key": key_node,
+                "nonce_identity": nonce_identity,
+                "key_identity": key_identity,
+                "scope_id": context["scope_id"],
+                "line": cipher_call.lineno,
+                "call": encryption_call,
+            })
 
     return encryptions
 
 
-def check_gcm_authentication(tree):
+def check_gcm_authentication(tree, cipher_node=None):
+    if cipher_node is not None:
+        context = _cipher_instance_context(tree, cipher_node)
+        if context is None:
+            return False, False
+
+        encryption_calls = _cipher_instance_calls(
+            tree,
+            context,
+            {"encrypt_and_digest"},
+        )
+        if not encryption_calls:
+            return False, False
+
+        output_bindings = {
+            id(call): _assigned_bindings(tree, call)
+            for call in encryption_calls
+        }
+        for encrypt_call in encryption_calls:
+            expected = output_bindings[id(encrypt_call)]
+            if not expected:
+                continue
+            expected_names = {
+                (name, (context["scope_id"], binding_id))
+                for name, binding_id in expected.items()
+            }
+            for decrypt_call in ast.walk(tree):
+                if (
+                    not isinstance(decrypt_call, ast.Call)
+                    or get_call_name(decrypt_call) != "decrypt_and_verify"
+                    or get_lexical_scope_id(
+                        decrypt_call,
+                        context["parent_map"],
+                        tree,
+                    ) != context["scope_id"]
+                ):
+                    continue
+                references = {
+                    (name.id, _name_binding_identity(
+                        name,
+                        tree,
+                        context["parent_map"],
+                    ))
+                    for argument in decrypt_call.args
+                    for name in _name_nodes(argument)
+                }
+                if expected_names.issubset(references):
+                    return True, True
+        return True, False
+
     encryption = False
     decryption = False
 
@@ -3457,6 +3913,21 @@ def check_gcm_authentication(tree):
 # ============================================================
 # CRYPTOGUARD - REPORT FORMATTING
 # ============================================================
+
+def _redact_report_value(value):
+    if isinstance(value, str):
+        return redact_sensitive_text(value)
+    if isinstance(value, dict):
+        return {
+            key: _redact_report_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_report_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_report_value(item) for item in value)
+    return value
+
 
 def format_report(findings):
     """
@@ -3483,6 +3954,10 @@ def format_report(findings):
 
     lines = []
     separator = "=" * 72
+    safe_findings = [
+        _redact_report_value(finding)
+        for finding in findings
+    ]
 
     lines.extend([
         "",
@@ -3491,7 +3966,7 @@ def format_report(findings):
         separator,
     ])
 
-    for index, finding in enumerate(findings, 1):
+    for index, finding in enumerate(safe_findings, 1):
         lines.extend([
             "",
             f"  Finding {index}",
@@ -3515,6 +3990,11 @@ def format_report(findings):
                 f"  IV reused                       : "
                 f"{finding.get('iv_reused', finding.get('same_iv_variable_reused', 'N/A'))}"
             )
+            if finding.get("iv_reuse_status"):
+                lines.append(
+                    f"  IV reuse analysis               : "
+                    f"{finding['iv_reuse_status']}"
+                )
             lines.append(
                 f"  HMAC generated                  : "
                 f"{finding.get('hmac_generation_observed', finding.get('hmac_generated', 'N/A'))}"
@@ -3541,6 +4021,11 @@ def format_report(findings):
                 f"  Nonce reused                    : "
                 f"{finding.get('nonce_reused', finding.get('same_nonce_variable_reused', 'N/A'))}"
             )
+            if finding.get("nonce_reuse_status"):
+                lines.append(
+                    f"  Nonce reuse analysis             : "
+                    f"{finding['nonce_reuse_status']}"
+                )
             lines.append(
                 f"  Encryption authentication       : "
                 f"{finding.get('encryption_authentication_observed', 'N/A')}"
@@ -3566,10 +4051,11 @@ def format_report(findings):
 
     # Summary
     rule_counts = Counter(
-        finding.get("rule_id", "UNKNOWN") for finding in findings
+        finding.get("rule_id", "UNKNOWN") for finding in safe_findings
     )
     severity_counts = Counter(
-        finding.get("severity", "UNKNOWN").upper() for finding in findings
+        finding.get("severity", "UNKNOWN").upper()
+        for finding in safe_findings
     )
 
     lines.extend([
@@ -3577,7 +4063,7 @@ def format_report(findings):
         separator,
         "  CRYPTOGUARD SCAN SUMMARY",
         separator,
-        f"  Total findings : {len(findings)}",
+        f"  Total findings : {len(safe_findings)}",
         "",
         "  Findings by rule:",
     ])

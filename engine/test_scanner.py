@@ -113,6 +113,7 @@ def check_gcm_nonce_reuse(findings):
         len(findings) == 2
         and all(
             finding.get("nonce_reused") is True
+            and finding.get("nonce_reuse_status") == "potential_reuse"
             and finding.get("severity") == "HIGH"
             for finding in findings
         )
@@ -1044,6 +1045,144 @@ if items[0] == "alpha":
             check_cbc_distinct_keys,
             "Distinct CBC key variables were incorrectly flagged",
         )
+
+    def test_cbc_authentication_is_associated_with_each_cipher_instance(self):
+        source = '''
+from Crypto.Cipher import AES
+from Crypto.Random import get_random_bytes
+import hmac
+import hashlib
+
+key1 = get_random_bytes(32)
+key2 = get_random_bytes(32)
+mac_key = get_random_bytes(32)
+iv1 = get_random_bytes(16)
+iv2 = get_random_bytes(16)
+cipher1 = AES.new(key1, AES.MODE_CBC, iv=iv1)
+ciphertext1 = cipher1.encrypt(data1)
+mac1 = hmac.new(mac_key, iv1 + ciphertext1, hashlib.sha256).digest()
+if hmac.compare_digest(mac1, received_mac):
+    decrypt1 = AES.new(key1, AES.MODE_CBC, iv=iv1)
+    plaintext1 = decrypt1.decrypt(ciphertext1)
+cipher2 = AES.new(key2, AES.MODE_CBC, iv=iv2)
+ciphertext2 = cipher2.encrypt(data2)
+'''
+        findings = [
+            item for item in scan_code(source)
+            if item.get("rule_id") == "CG002"
+            and "iv_details" in item
+        ]
+
+        self.assertEqual(len(findings), 2)
+        first, second = findings
+        self.assertTrue(first["hmac_generated"])
+        self.assertTrue(first["hmac_protects_iv_and_ciphertext"])
+        self.assertTrue(first["hmac_verification"])
+        self.assertTrue(first["verification_before_decryption"])
+        self.assertFalse(second["hmac_generated"])
+        self.assertFalse(second["hmac_protects_iv_and_ciphertext"])
+        self.assertFalse(second["hmac_verification"])
+        self.assertFalse(second["verification_before_decryption"])
+
+    def test_cbc_instances_in_separate_functions_do_not_share_iv_reuse_state(self):
+        source = '''
+from Crypto.Cipher import AES
+def first(key, iv, data):
+    cipher = AES.new(key, AES.MODE_CBC, iv=iv)
+    return cipher.encrypt(data)
+def second(key, iv, data):
+    cipher = AES.new(key, AES.MODE_CBC, iv=iv)
+    return cipher.encrypt(data)
+'''
+        findings = [
+            item for item in scan_code(source)
+            if item.get("rule_id") == "CG002"
+            and "iv_details" in item
+        ]
+
+        self.assertEqual(len(findings), 2)
+        self.assertTrue(all(
+            not item["same_iv_variable_reused"]
+            for item in findings
+        ))
+
+    def test_cbc_conditional_iv_bindings_remain_unresolved_for_reuse(self):
+        source = '''
+from Crypto.Cipher import AES
+if use_first:
+    iv = first_iv
+else:
+    iv = second_iv
+key = get_key()
+cipher1 = AES.new(key, AES.MODE_CBC, iv=iv)
+cipher1.encrypt(data1)
+cipher2 = AES.new(key, AES.MODE_CBC, iv=iv)
+cipher2.encrypt(data2)
+'''
+        findings = [
+            item for item in scan_code(source)
+            if item.get("rule_id") == "CG002"
+            and "iv_details" in item
+        ]
+
+        self.assertEqual(len(findings), 2)
+        self.assertTrue(all(
+            not item["same_iv_variable_reused"]
+            and item["iv_reuse_status"] == "unresolved"
+            for item in findings
+        ))
+
+    def test_gcm_authentication_does_not_bleed_between_instances(self):
+        source = '''
+from Crypto.Cipher import AES
+from Crypto.Random import get_random_bytes
+key1 = get_random_bytes(32)
+key2 = get_random_bytes(32)
+nonce1 = get_random_bytes(16)
+nonce2 = get_random_bytes(16)
+secure = AES.new(key1, AES.MODE_GCM, nonce=nonce1)
+ciphertext1, tag1 = secure.encrypt_and_digest(data1)
+decrypt_secure = AES.new(key1, AES.MODE_GCM, nonce=nonce1)
+plaintext1 = decrypt_secure.decrypt_and_verify(ciphertext1, tag1)
+insecure = AES.new(key2, AES.MODE_GCM, nonce=nonce2)
+ciphertext2 = insecure.encrypt(data2)
+'''
+        findings = [
+            item for item in scan_code(source)
+            if item.get("rule_id") == "CG002"
+            and "nonce_details" in item
+        ]
+
+        self.assertEqual(len(findings), 2)
+        self.assertTrue(findings[0]["encryption_authentication_observed"])
+        self.assertTrue(findings[0]["decryption_authentication_observed"])
+        self.assertFalse(findings[1]["encryption_authentication_observed"])
+        self.assertFalse(findings[1]["decryption_authentication_observed"])
+
+    def test_gcm_same_nonce_with_distinct_keys_is_not_called_reuse(self):
+        source = '''
+from Crypto.Cipher import AES
+from Crypto.Random import get_random_bytes
+key1 = get_random_bytes(32)
+key2 = get_random_bytes(32)
+nonce = get_random_bytes(16)
+cipher1 = AES.new(key1, AES.MODE_GCM, nonce=nonce)
+ciphertext1, tag1 = cipher1.encrypt_and_digest(data1)
+cipher2 = AES.new(key2, AES.MODE_GCM, nonce=nonce)
+ciphertext2, tag2 = cipher2.encrypt_and_digest(data2)
+'''
+        findings = [
+            item for item in scan_code(source)
+            if item.get("rule_id") == "CG002"
+            and "nonce_details" in item
+        ]
+
+        self.assertEqual(len(findings), 2)
+        self.assertTrue(all(
+            not item["nonce_reused"]
+            and item["nonce_reuse_status"] == "not_observed"
+            for item in findings
+        ))
 
     def test_md5_calls_are_detected_once_each(self):
         source_code = '''

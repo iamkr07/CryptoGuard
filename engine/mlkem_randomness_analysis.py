@@ -245,6 +245,16 @@ def _trace_input(
     if visited_names is None:
         visited_names = set()
 
+    if _is_fixed_random_input_literal(node):
+        return [{
+            "status": "literal_input",
+            "source_line": getattr(node, "lineno", None),
+            "source_column": (
+                node.col_offset + 1 if hasattr(node, "col_offset") else None
+            ),
+            "flow": flow,
+        }]
+
     if isinstance(node, ast.Name):
         if node.id in visited_names:
             return [{
@@ -376,9 +386,50 @@ def _looks_like_random_input(name, operation):
     )
 
 
+def _is_fixed_random_input_literal(node):
+    if isinstance(node, ast.Constant):
+        return (
+            isinstance(node.value, (bytes, str))
+            and len(node.value) == 32
+        )
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Mult):
+        return False
+
+    left, right = node.left, node.right
+    if isinstance(left, ast.Constant) and isinstance(left.value, (bytes, str)):
+        literal, count = left.value, right
+    elif (
+        isinstance(right, ast.Constant)
+        and isinstance(right.value, (bytes, str))
+    ):
+        literal, count = right.value, left
+    else:
+        return False
+
+    return (
+        isinstance(count, ast.Constant)
+        and isinstance(count.value, int)
+        and not isinstance(count.value, bool)
+        and len(literal) * count.value == 32
+    )
+
+
+def _standard_positional_role(operation, index):
+    """Return FIPS 203's deterministic input role, not a generic arg guess."""
+    if operation == "ML-KEM.KeyGen":
+        return ("d", "z")[index] if index < 2 else None
+    if operation == "ML-KEM.Encaps" and index == 1:
+        return "m"
+    return None
+
+
 def _input_candidates(call, operation, bindings):
     candidates = []
     allowed_names = RANDOM_INPUT_NAMES[operation]
+    has_parameter_set = any(
+        _is_parameter_set_literal(argument)
+        for argument in call.args
+    )
     for keyword in call.keywords:
         if keyword.arg is None:
             candidates.append(("dynamic_keyword_inputs", keyword.value))
@@ -400,6 +451,29 @@ def _input_candidates(call, operation, bindings):
         if operation == "ML-KEM.Encaps" and index == 0:
             continue
         if _is_parameter_set_literal(argument):
+            continue
+        role = (
+            None
+            if has_parameter_set
+            else _standard_positional_role(operation, index)
+        )
+        if (
+            role is not None
+            and (
+                _is_fixed_random_input_literal(argument)
+                or (
+                    isinstance(argument, ast.Name)
+                    and (
+                        argument.id.lower() == role
+                        or _looks_like_random_input(
+                            argument.id,
+                            operation,
+                        )
+                    )
+                )
+            )
+        ):
+            candidates.append((role, argument))
             continue
         if _contains_random_api(argument, bindings):
             candidates.append(("random_input", argument))

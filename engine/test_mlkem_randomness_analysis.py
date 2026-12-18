@@ -67,6 +67,75 @@ class MLKEMRandomnessAnalysisTests(unittest.TestCase):
             for record in records
         ))
 
+    def test_positional_keygen_d_z_inputs_follow_imported_api_aliases(self):
+        source = (
+            "from mlkem import KeyGen as generate\n"
+            "from secrets import token_bytes as entropy_bytes\n"
+            "d_seed = entropy_bytes(32)\n"
+            "z_seed = entropy_bytes(32)\n"
+            "keypair = generate(d_seed, z_seed)\n"
+        )
+
+        records = analyze_mlkem_randomness(source)
+
+        self.assertEqual(len(records), 2)
+        self.assertEqual(
+            [record["input_roles"] for record in records],
+            [["d"], ["z"]],
+        )
+        self.assertTrue(all(
+            record["randomness_source_status"] == "cryptographic_api_pattern"
+            and record["source_api"] == "secrets.token_bytes"
+            for record in records
+        ))
+
+    def test_positional_encaps_m_literal_is_reported_without_contents(self):
+        source = (
+            "from mlkem import Encaps as encapsulate\n"
+            'result = encapsulate(public_key, b"\\x00" * 32)\n'
+        )
+
+        records = analyze_mlkem_randomness(source)
+
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["input_roles"], ["m"])
+        self.assertEqual(records[0]["randomness_source_status"], "literal_input")
+        self.assertNotIn("\\x00", repr(records))
+
+    def test_positional_keygen_fixed_d_z_vectors_are_observed(self):
+        source = (
+            "import mlkem\n"
+            'keypair = mlkem.keygen(b"\\x00" * 32, b"\\x01" * 32)\n'
+        )
+
+        records = analyze_mlkem_randomness(source)
+
+        self.assertEqual(len(records), 2)
+        self.assertEqual(
+            [record["input_roles"] for record in records],
+            [["d"], ["z"]],
+        )
+        self.assertTrue(all(
+            record["randomness_source_status"] == "literal_input"
+            for record in records
+        ))
+        self.assertNotIn("\\x00", repr(records))
+
+    def test_positional_unrelated_options_are_not_randomness(self):
+        source = (
+            "import mlkem\n"
+            'keypair = mlkem.keygen(configuration, "ML-KEM-768")\n'
+            "result = mlkem.encaps(public_key, operation_mode, options)\n"
+        )
+
+        records = analyze_mlkem_randomness(source)
+
+        self.assertEqual(len(records), 2)
+        self.assertTrue(all(
+            record["randomness_source_status"] == "not_exposed"
+            for record in records
+        ))
+
     def test_insecure_random_api_is_detected_in_encaps_context(self):
         source = (
             "import mlkem\n"
