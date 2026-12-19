@@ -66,7 +66,7 @@ def iter_python_files(project_root, excluded_dirs=None):
             yield path
 
 
-def scan_project(project_root, excluded_dirs=None):
+def scan_project(project_root, excluded_dirs=None, progress_callback=None):
     """
     Scan every eligible .py file.
 
@@ -79,6 +79,7 @@ def scan_project(project_root, excluded_dirs=None):
     results = []
     all_findings = []
     skipped_files = []
+    completed = 0
 
     for file_path in files:
         relative_path = file_path.relative_to(root).as_posix()
@@ -93,6 +94,12 @@ def scan_project(project_root, excluded_dirs=None):
                 "file": relative_path,
                 "error": str(error),
             })
+            completed += 1
+            if progress_callback is not None and (
+                completed == len(files)
+                or completed % max(1, len(files) // 100) == 0
+            ):
+                progress_callback(completed, len(files))
             continue
 
         audit_result = audit_code(source, file_path=relative_path)
@@ -109,6 +116,12 @@ def scan_project(project_root, excluded_dirs=None):
             "status": audit_result["status"],
         })
         all_findings.extend(findings)
+        completed += 1
+        if progress_callback is not None and (
+            completed == len(files)
+            or completed % max(1, len(files) // 100) == 0
+        ):
+            progress_callback(completed, len(files))
 
     audit_findings = [
         finding

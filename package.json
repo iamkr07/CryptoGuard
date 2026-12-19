@@ -9,15 +9,38 @@
   "categories": [
     "Other"
   ],
-  "activationEvents": [],
+  "activationEvents": [
+    "onCommand:cryptoguard.auditWorkspace",
+    "onCommand:cryptoguard.navigateToFinding",
+    "onCommand:cryptoguard.filterFindingsBySeverity"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
       {
-        "command": "cryptoguard.helloWorld",
-        "title": "Hello World"
+        "command": "cryptoguard.auditWorkspace",
+        "title": "CryptoGuard: Audit Workspace"
+      },
+      {
+        "command": "cryptoguard.navigateToFinding",
+        "title": "CryptoGuard: Navigate to Finding"
+      },
+      {
+        "command": "cryptoguard.filterFindingsBySeverity",
+        "title": "CryptoGuard: Filter Findings by Severity"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "CryptoGuard",
+      "properties": {
+        "cryptoguard.pythonPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Python interpreter executable used for static workspace audits. On Windows, Python 3 is discovered with the py launcher when this is empty."
+        }
+      }
+    }
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",

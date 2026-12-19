@@ -5,9 +5,8 @@ scanner reports selected cryptographic API risks and configuration patterns
 without executing the inspected application. A recursive project scanner
 reports findings per file and in a project-wide summary.
 
-The repository also contains a Visual Studio Code extension scaffold. The
-current extension is the generated “Hello World” sample and is not yet
-connected to the Python scanner.
+The repository includes a Visual Studio Code extension for running the
+existing Python workspace scanner and displaying its findings.
 
 ## Current scope
 
@@ -50,12 +49,16 @@ and tested in the engine.
 engine/
   scanner.py                 Single-source scanner and finding formatter
   project_scanner.py         Recursive Python project scanner and CLI
+  extension_bridge.py        JSON bridge used by the VS Code extension
+  remediation.py             Finding-linked explanations and recommendations
   test_scanner.py            Scanner rule regression tests
   test_project_scanner.py    Project-scanner regression tests
+  test_remediation.py        Remediation mapping and safety tests
 src/
-  extension.ts               VS Code extension scaffold (Hello World)
+  extension.ts               VS Code workspace-audit command
+  audit.ts                   Python bridge and report validation/rendering
   test/
-    extension.test.ts        Extension-host sample test
+    extension.test.ts        Extension integration tests
 .vscode/                     VS Code launch, task, settings, recommendations
 package.json                 Extension manifest and npm scripts
 package-lock.json            Locked npm development dependencies
@@ -112,7 +115,7 @@ The single-source API is available by importing `scan_code` from
 `engine.scanner`. The module does not currently provide a command-line
 interface for scanning an individual file.
 
-### VS Code extension scaffold
+### VS Code extension
 
 The extension development toolchain is declared in `package.json` and locked
 by `package-lock.json`. The manifest declares a VS Code engine range of
@@ -124,10 +127,47 @@ npm ci
 npm run compile
 ```
 
-Run linting with `npm run lint`. `npm test` uses the VS Code extension test
-runner and may download a VS Code test instance. The extension currently
-registers only `cryptoguard.helloWorld`; it does not invoke or display Python
-scanner results.
+Run linting with `npm run lint`. `npm test` runs the extension tests inside
+the VS Code test host and may download a VS Code test instance. In VS Code,
+run **CryptoGuard: Audit Workspace** from the Command Palette. For a
+multi-root workspace, the active editor's folder is selected when possible;
+otherwise choose one folder explicitly. The audit never scans sibling roots.
+The cancellable progress notification reports per-file scanning progress.
+**CryptoGuard: Navigate to Finding** opens a finding's available source line,
+and **CryptoGuard: Filter Findings by Severity** filters the displayed static
+findings. Stale, missing, or out-of-workspace locations are not opened.
+
+The extension invokes `engine.extension_bridge`, which uses the existing
+unified project scanner and emits finding-linked remediation advice. Advice
+includes an explanation, recommendation applicability/confidence, and a
+template only when its library and context are sufficiently known. It does
+not modify project files. Finding severity and remediation confidence are
+separate. FIPS 203 traceability is retained; static recommendations do not
+establish FIPS compliance or module validation.
+
+The output separates static findings from dynamic-analysis availability,
+execution state, coverage, and unassessed behavior. Dynamic execution is only
+reported as available when the engine detects a verified isolation backend;
+the static command does not request or start dynamic execution. With the
+current backend configuration, dynamic execution is unavailable and runtime
+observations are empty.
+
+The extension discovers Python 3 using `py -3` then `python` on Windows, and
+`python3` then `python` on other platforms. Set `cryptoguard.pythonPath` to an
+interpreter executable when discovery is unsuitable. No findings do not prove
+that a workspace is secure or FIPS compliant. No runtime observation is not
+evidence of safety, and unsupported APIs or unexecuted paths remain
+unassessed. Dynamic execution is not enabled or invoked by this command.
+
+## Remediation foundation
+
+`engine.remediation` maps normalized audit findings to finding-specific
+explanations and conservative recommendations. It covers the existing
+algorithm, AES configuration, randomness, hardcoded-secret, key-exposure,
+key-strength, key-reuse, password-KDF, RSA/ECC, and ML-KEM findings where
+context supports an explanation. Unsupported and ambiguous cases are labeled
+for manual review. Recommendations and templates are display-only; the
+extension never applies them to source files.
 
 ## Current limitations
 
@@ -137,13 +177,15 @@ scanner results.
   unresolved dynamic parameters may not be reported.
 - Some rules are context-sensitive heuristics and require human review.
 - The project scanner currently scans Python files only.
-- The VS Code extension is a scaffold and is not integrated with the scanner.
-- Minimum supported Python and VS Code versions have not been independently
-  validated beyond the versions declared/configured in this repository.
+- The VS Code extension scans Python files only, and the engine remains a
+  heuristic static analyzer rather than a complete cryptographic audit.
+- VS Code extension-host tests exercise the declared minimum VS Code version
+  1.150.0; this is not a certification of future VS Code releases. The engine
+  does not declare a separate Python minimum or certify future Python versions.
 
 ## Future plans
 
-Potential future work includes extending the analyzer to post-quantum
-cryptography and ML-KEM (standardized as FIPS 203), including static checks for
-library/API selection and configuration where reliable. This analysis is
-planned and is not implemented in the current rules.
+Potential future work includes expanding context-aware remediation templates,
+library/version-specific applicability checks, and user-directed remediation
+workflows. ML-KEM/FIPS 203 analysis already exists; recommendations do not
+claim that a suggested source change establishes validation or compliance.
