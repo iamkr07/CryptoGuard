@@ -17,6 +17,7 @@ try:
     )
     from .project_scanner import format_project_report, scan_project
     from .remediation import recommend_finding
+    from .source_edit import generate_source_edits
 except ImportError:
     from audit_finding import normalize_finding
     from dynamic_analysis import (
@@ -29,6 +30,7 @@ except ImportError:
     )
     from project_scanner import format_project_report, scan_project
     from remediation import recommend_finding
+    from source_edit import generate_source_edits
 
 
 _EXECUTED_STATES = frozenset({
@@ -152,8 +154,41 @@ def build_payload(project_root, progress_callback=None):
         normalize_finding(finding).to_dict()
         for finding in result["audit_findings"]
     ]
-    for finding in static_findings:
-        finding["remediation_advice"] = recommend_finding(finding)
+    source_edit_results = generate_source_edits(
+        result["project_root"],
+        static_findings,
+    )
+    for index, finding in enumerate(static_findings):
+        advice = recommend_finding(finding)
+        source_edit_result = source_edit_results.get(index)
+        if source_edit_result:
+            proposal = advice["proposal"]
+            source_edit = source_edit_result["source_edit"]
+            if (
+                source_edit
+                and advice["status"] == "supported"
+                and advice["validation"]["status"] == "passed"
+            ):
+                proposal["source_edit"] = source_edit
+                advice["validation"]["checks"].extend([
+                    "the source edit matches the exact static finding and current file hash",
+                    "the replacement changes only random.getrandbits to secrets.randbits with the original argument unchanged",
+                    "the resulting Python source parses and passed structural, path, overlap, FIPS, and secret checks without execution",
+                ])
+                advice["validation"]["limitations"].append(
+                    "Static AST validation does not establish application-level cryptographic correctness or runtime module behavior."
+                )
+            elif source_edit:
+                source_edit_result["reason"] = (
+                    "The remediation recommendation did not pass its existing validation."
+                )
+            reason = source_edit_result.get("reason")
+            if reason:
+                proposal["manual_decisions"].append(reason)
+                advice["limitations"].append(
+                    "No automatic source edit was generated: " + reason
+                )
+        finding["remediation_advice"] = advice
     severity_counts = Counter(
         (finding.get("severity") or "UNKNOWN").upper()
         for finding in static_findings

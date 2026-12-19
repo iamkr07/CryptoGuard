@@ -1,10 +1,18 @@
-import { ChildProcess, SpawnOptions, spawn } from 'child_process';
+import { ChildProcess, SpawnOptions, spawn, spawnSync } from 'child_process';
+import { createHash } from 'crypto';
 import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
 import * as assert from 'assert';
-import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import {
+	chmodSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import * as vscode from 'vscode';
 import {
 	AuditAlreadyRunningError,
 	AuditCancelledError,
@@ -26,6 +34,14 @@ import {
 	resolveWorkspaceFolder,
 	resolveWorkspacePath,
 } from '../audit';
+import {
+	classifyFindingRescan,
+	formatPreviewContext,
+	isWithinWorkspaceRoot,
+	RemediationPreviewError,
+	RemediationPreviewManager,
+} from '../remediationPreview';
+import { rescanAfterRemediation } from '../extension';
 
 interface SpawnCall {
 	command: string;
@@ -65,7 +81,19 @@ suite('CryptoGuard extension audit integration', () => {
 		workspaceRoot = mkdtempSync(path.join(os.tmpdir(), 'cryptoguard workspace-'));
 	});
 
-	suiteTeardown(() => {
+	suiteTeardown(async () => {
+		for (const document of [...vscode.workspace.textDocuments]) {
+			if (
+				document.uri.scheme === 'file' &&
+				isWithinWorkspaceRoot(workspaceRoot, document.uri.fsPath)
+			) {
+				await vscode.window.showTextDocument(document);
+				await vscode.commands.executeCommand(
+					'workbench.action.revertAndCloseActiveEditor'
+				);
+			}
+		}
+		await new Promise(resolve => setTimeout(resolve, 250));
 		rmSync(extensionRoot, { recursive: true, force: true });
 		rmSync(workspaceRoot, { recursive: true, force: true });
 	});
@@ -106,9 +134,532 @@ suite('CryptoGuard extension audit integration', () => {
 		assert.ok(manifest.contributes.commands.some(command =>
 			command.command === 'cryptoguard.filterFindingsBySeverity'
 		));
+		assert.ok(manifest.contributes.commands.some(command =>
+			command.command === 'cryptoguard.previewRemediation'
+		));
+		assert.ok(manifest.contributes.commands.some(command =>
+			command.command === 'cryptoguard.keepRemediationPreview'
+		));
+		assert.ok(manifest.contributes.commands.some(command =>
+			command.command === 'cryptoguard.rejectRemediationPreview'
+		));
+		assert.ok(manifest.contributes.commands.some(command =>
+			command.command === 'cryptoguard.applyRemediationPreview'
+		));
 		assert.ok(manifest.activationEvents.includes(
 			'onCommand:cryptoguard.navigateToFinding'
 		));
+	});
+
+	test('opens a native diff for the exact finding source and keeps source unchanged', async () => {
+		const source = 'cipher = AES.new(key, AES.MODE_ECB)\n';
+		const proposed = 'cipher = AES.new(key, AES.MODE_GCM)\n';
+		const sourcePath = path.join(workspaceRoot, 'preview.py');
+		writeFileSync(sourcePath, source, 'utf8');
+		let originalUri: vscode.Uri | undefined;
+		let proposedUri: vscode.Uri | undefined;
+		let diffTitle = '';
+		const manager = new RemediationPreviewManager((original, replacement, title) => {
+			originalUri = original;
+			proposedUri = replacement;
+			diffTitle = title;
+			return Promise.resolve(undefined);
+		});
+		try {
+			const prepared = await manager.open(
+				workspaceRoot,
+				previewFinding(source, proposed)
+			);
+			assert.strictEqual(
+				originalUri?.fsPath.toLowerCase(),
+				sourcePath.toLowerCase()
+			);
+			assert.strictEqual(proposedUri?.toString(), prepared.proposedUri.toString());
+			assert.match(diffTitle, /CG002/);
+			const proposedDocument = await vscode.workspace.openTextDocument(
+				prepared.proposedUri
+			);
+			assert.deepStrictEqual(proposedDocument.getText().split('\n'), [
+				'cipher = AES.new(key, AES.MODE_GCM)',
+				'',
+			]);
+			assert.deepStrictEqual(source.split('\n'), [
+				'cipher = AES.new(key, AES.MODE_ECB)',
+				'',
+			]);
+			assert.strictEqual(readFileSync(sourcePath, 'utf8'), source);
+			assert.strictEqual(await manager.keep(prepared.id), 'approved');
+			assert.strictEqual(await manager.keep(prepared.id), 'already_approved');
+			assert.strictEqual(manager.getStatus(prepared.id), 'approved');
+			const approvedProposal = manager.getApprovedProposals()[0];
+			assert.strictEqual(approvedProposal.id, prepared.id);
+			assert.strictEqual(approvedProposal.sourceSha256, prepared.sourceSha256);
+			assert.strictEqual(
+				approvedProposal.expectedText,
+				'cipher = AES.new(key, AES.MODE_ECB)'
+			);
+			assert.strictEqual(
+				approvedProposal.replacement,
+				'cipher = AES.new(key, AES.MODE_GCM)'
+			);
+			assert.strictEqual(approvedProposal.findingIdentity.length, 64);
+			assert.strictEqual(manager.reject(prepared.id), true);
+			assert.deepStrictEqual(manager.getApprovedProposals(), []);
+			assert.strictEqual(readFileSync(sourcePath, 'utf8'), source);
+		} finally {
+			const sourceDocument = vscode.workspace.textDocuments.find(document =>
+				document.uri.scheme === 'file' &&
+				path.resolve(document.uri.fsPath) === path.resolve(sourcePath)
+			);
+			if (sourceDocument) {
+				await vscode.window.showTextDocument(sourceDocument);
+				await vscode.commands.executeCommand(
+					'workbench.action.revertAndCloseActiveEditor'
+				);
+			}
+			manager.dispose();
+			rmSync(sourcePath, { force: true });
+		}
+	});
+
+	test('rejects repeated actions idempotently and discards virtual preview text', async () => {
+		const source = 'value = 1\n';
+		const proposed = 'value = 2\n';
+		const sourcePath = path.join(workspaceRoot, 'reject-preview.py');
+		writeFileSync(sourcePath, source, 'utf8');
+		const manager = new RemediationPreviewManager(() => Promise.resolve(undefined));
+		try {
+			const preview = await manager.open(
+				workspaceRoot,
+				previewFinding(source, proposed, 'reject-preview.py')
+			);
+			assert.strictEqual(manager.reject(preview.id), true);
+			assert.strictEqual(manager.reject(preview.id), true);
+			assert.strictEqual(manager.getStatus(preview.id), 'rejected');
+			assert.strictEqual(await manager.keep(preview.id), 'rejected');
+			assert.strictEqual(await manager.apply(preview.id), 'rejected');
+			const discarded = await vscode.workspace.openTextDocument(preview.proposedUri);
+			assert.strictEqual(discarded.getText(), '');
+			assert.strictEqual(readFileSync(sourcePath, 'utf8'), source);
+		} finally {
+			manager.dispose();
+			rmSync(sourcePath, { force: true });
+		}
+	});
+
+	test('a new audit reset invalidates previously approved proposals', async () => {
+		const source = 'value = 1\n';
+		const sourcePath = path.join(workspaceRoot, 'reset-approval.py');
+		writeFileSync(sourcePath, source, 'utf8');
+		const manager = new RemediationPreviewManager(() => Promise.resolve(undefined));
+		try {
+			const preview = await manager.open(
+				workspaceRoot,
+				previewFinding(source, 'value = 2\n', 'reset-approval.py')
+			);
+			assert.strictEqual(await manager.keep(preview.id), 'approved');
+			manager.reset();
+			assert.deepStrictEqual(manager.getApprovedProposals(), []);
+			assert.strictEqual(await manager.apply(preview.id), 'not_found');
+		} finally {
+			manager.dispose();
+			rmSync(sourcePath, { force: true });
+		}
+	});
+
+	test('applies only the explicitly approved single-line edit and consumes it once', async () => {
+		const source = 'value = 1\n';
+		const replacement = 'value = 2\n';
+		const sourcePath = path.join(workspaceRoot, 'apply-preview.py');
+		writeFileSync(sourcePath, source, 'utf8');
+		const manager = new RemediationPreviewManager(() => Promise.resolve(undefined));
+		try {
+			const finding = previewFinding(source, replacement, 'apply-preview.py');
+			const proposal = finding.remediation_advice?.proposal;
+			assert.ok(proposal);
+			delete proposal.source_preview;
+			proposal.source_edit = {
+				proposal_id: 'cg-proposal-apply-01',
+				rule_id: 'CG002',
+				file_path: 'apply-preview.py',
+				original_sha256: createHash('sha256').update(source).digest('hex'),
+				line: 1,
+				expected_text: 'value = 1',
+				replacement: 'value = 2',
+			};
+			const preview = await manager.open(
+				workspaceRoot,
+				finding
+			);
+			assert.strictEqual(preview.id, 'cg-proposal-apply-01');
+			assert.strictEqual(manager.getApprovedProposal(preview.id), undefined);
+			assert.strictEqual(await manager.apply(preview.id), 'not_approved');
+			assert.strictEqual(await manager.keep(preview.id), 'approved');
+			assert.strictEqual(await manager.apply(preview.id), 'applied');
+			assert.strictEqual(readFileSync(sourcePath, 'utf8'), replacement);
+			assert.strictEqual(await manager.apply(preview.id), 'consumed');
+			assert.strictEqual(manager.getApprovedProposal(preview.id), undefined);
+		} finally {
+			manager.dispose();
+			rmSync(sourcePath, { force: true });
+		}
+	});
+
+	test('parses, previews, approves, applies, and rescans a source-bound CG008 edit', async function () {
+		this.timeout(15_000);
+		const source = [
+			'import random',
+			'import secrets',
+			'key = random.getrandbits(256)',
+			'',
+		].join('\n');
+		const replacement = 'key = secrets.randbits(256)';
+		const sourcePath = path.join(workspaceRoot, 'cg008-source-edit.py');
+		writeFileSync(sourcePath, source, 'utf8');
+		const initialReport = runPythonBridge(workspaceRoot);
+		const parsedFinding = initialReport.static_analysis.findings.find(
+			item => item.rule_id === 'CG008' &&
+				item.file_path === 'cg008-source-edit.py'
+		);
+		assert.ok(parsedFinding);
+		const sourceEdit = parsedFinding.remediation_advice?.proposal?.source_edit;
+		assert.ok(sourceEdit);
+		assert.strictEqual(sourceEdit.expected_text, 'key = random.getrandbits(256)');
+		assert.strictEqual(sourceEdit.replacement, replacement);
+		assert.strictEqual(
+			sourceEdit.original_sha256,
+			createHash('sha256').update(readFileSync(sourcePath)).digest('hex')
+		);
+		const manager = new RemediationPreviewManager(
+			() => Promise.resolve(undefined)
+		);
+		try {
+			const preview = await manager.open(workspaceRoot, parsedFinding);
+			const proposedDocument = await vscode.workspace.openTextDocument(
+				preview.proposedUri
+			);
+			assert.match(proposedDocument.getText(), /key = secrets\.randbits\(256\)/);
+			assert.strictEqual(readFileSync(sourcePath, 'utf8'), source);
+			assert.strictEqual(await manager.keep(preview.id), 'approved');
+			assert.strictEqual(await manager.apply(preview.id), 'applied');
+			assert.strictEqual(
+				readFileSync(sourcePath, 'utf8'),
+				source.replace('key = random.getrandbits(256)', replacement)
+			);
+			assert.strictEqual(await manager.apply(preview.id), 'consumed');
+			const rescannedReport = runPythonBridge(workspaceRoot);
+			assert.strictEqual(
+				await rescanAfterRemediation(parsedFinding, async () =>
+					rescannedReport.static_analysis.findings
+				),
+				'disappeared'
+			);
+		} finally {
+			const sourceDocument = vscode.workspace.textDocuments.find(document =>
+				document.uri.scheme === 'file' &&
+				path.resolve(document.uri.fsPath) === path.resolve(sourcePath)
+			);
+			if (sourceDocument) {
+				await vscode.window.showTextDocument(sourceDocument);
+				await vscode.commands.executeCommand(
+					'workbench.action.revertAndCloseActiveEditor'
+				);
+			}
+			manager.dispose();
+			rmSync(sourcePath, { force: true });
+		}
+	});
+
+	test('refuses to apply to an unsaved editor buffer or a stale source', async () => {
+		const source = 'value = 1\n';
+		const sourcePath = path.join(workspaceRoot, 'unsafe-apply.py');
+		writeFileSync(sourcePath, source, 'utf8');
+		const manager = new RemediationPreviewManager(() => Promise.resolve(undefined));
+		try {
+			const unsaved = await manager.open(
+				workspaceRoot,
+				previewFinding(source, 'value = 2\n', 'unsafe-apply.py')
+			);
+			assert.strictEqual(await manager.keep(unsaved.id), 'approved');
+			const document = await vscode.workspace.openTextDocument(vscode.Uri.file(sourcePath));
+			const editor = await vscode.window.showTextDocument(document);
+			await editor.edit(builder => builder.insert(new vscode.Position(0, 0), '# unsaved\n'));
+			assert.strictEqual(await manager.apply(unsaved.id), 'unsaved_changes');
+			assert.strictEqual(readFileSync(sourcePath, 'utf8'), source);
+			await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+
+			writeFileSync(sourcePath, source, 'utf8');
+			const stale = await manager.open(
+				workspaceRoot,
+				previewFinding(source, 'value = 3\n', 'unsafe-apply.py')
+			);
+			assert.strictEqual(await manager.keep(stale.id), 'approved');
+			writeFileSync(sourcePath, 'value = 4\n', 'utf8');
+			assert.strictEqual(await manager.apply(stale.id), 'stale_source');
+			assert.strictEqual(readFileSync(sourcePath, 'utf8'), 'value = 4\n');
+		} finally {
+			manager.dispose();
+			rmSync(sourcePath, { force: true });
+		}
+	});
+
+	test('rejects read-only files before issuing a document edit', async () => {
+		const source = 'value = 1\n';
+		const sourcePath = path.join(workspaceRoot, 'readonly-apply.py');
+		writeFileSync(sourcePath, source, 'utf8');
+		const manager = new RemediationPreviewManager(() => Promise.resolve(undefined));
+		try {
+			const preview = await manager.open(
+				workspaceRoot,
+				previewFinding(source, 'value = 2\n', 'readonly-apply.py')
+			);
+			assert.strictEqual(await manager.keep(preview.id), 'approved');
+			chmodSync(sourcePath, 0o444);
+			assert.strictEqual(await manager.apply(preview.id), 'read_only');
+			chmodSync(sourcePath, 0o666);
+			assert.strictEqual(readFileSync(sourcePath, 'utf8'), source);
+		} finally {
+			chmodSync(sourcePath, 0o666);
+			manager.dispose();
+			rmSync(sourcePath, { force: true });
+		}
+	});
+
+	test('rolls back a failed save only while the result and file snapshot still match', async () => {
+		const source = 'value = 1\n';
+		const sourcePath = path.join(workspaceRoot, 'rollback-apply.py');
+		writeFileSync(sourcePath, source, 'utf8');
+		let saveCount = 0;
+		const manager = new RemediationPreviewManager(
+			() => Promise.resolve(undefined),
+			document => {
+				saveCount += 1;
+				writeFileSync(sourcePath, document.getText(), 'utf8');
+				return Promise.resolve(saveCount > 1);
+			}
+		);
+		try {
+			const preview = await manager.open(
+				workspaceRoot,
+				previewFinding(source, 'value = 2\n', 'rollback-apply.py')
+			);
+			assert.strictEqual(await manager.keep(preview.id), 'approved');
+			assert.strictEqual(await manager.apply(preview.id), 'save_failed');
+			assert.strictEqual(readFileSync(sourcePath, 'utf8'), source);
+			assert.strictEqual(manager.getStatus(preview.id), 'failed');
+		} finally {
+			manager.dispose();
+			rmSync(sourcePath, { force: true });
+		}
+	});
+
+	test('does not roll back over an intervening file change', async () => {
+		const source = 'value = 1\n';
+		const externalChange = 'value = user_change\n';
+		const sourcePath = path.join(workspaceRoot, 'intervening-apply.py');
+		writeFileSync(sourcePath, source, 'utf8');
+		const manager = new RemediationPreviewManager(
+			() => Promise.resolve(undefined),
+			() => {
+				writeFileSync(sourcePath, externalChange, 'utf8');
+				return Promise.resolve(false);
+			}
+		);
+		try {
+			const preview = await manager.open(
+				workspaceRoot,
+				previewFinding(source, 'value = 2\n', 'intervening-apply.py')
+			);
+			assert.strictEqual(await manager.keep(preview.id), 'approved');
+			assert.strictEqual(await manager.apply(preview.id), 'rollback_failed');
+			assert.strictEqual(readFileSync(sourcePath, 'utf8'), externalChange);
+		} finally {
+			manager.dispose();
+			rmSync(sourcePath, { force: true });
+		}
+	});
+
+	test('rejects approval when the source becomes stale or is deleted', async () => {
+		const source = 'value = 1\n';
+		const sourcePath = path.join(workspaceRoot, 'stale-preview.py');
+		writeFileSync(sourcePath, source, 'utf8');
+		const manager = new RemediationPreviewManager(() => Promise.resolve(undefined));
+		try {
+			const stale = await manager.open(
+				workspaceRoot,
+				previewFinding(source, 'value = 2\n', 'stale-preview.py')
+			);
+			writeFileSync(sourcePath, 'value = 3\n', 'utf8');
+			assert.strictEqual(await manager.keep(stale.id), 'stale_source');
+			assert.strictEqual(manager.getStatus(stale.id), 'rejected');
+
+			writeFileSync(sourcePath, source, 'utf8');
+			const deleted = await manager.open(
+				workspaceRoot,
+				previewFinding(source, 'value = 4\n', 'stale-preview.py')
+			);
+			rmSync(sourcePath, { force: true });
+			assert.strictEqual(await manager.keep(deleted.id), 'stale_source');
+			assert.strictEqual(manager.getStatus(deleted.id), 'rejected');
+		} finally {
+			manager.dispose();
+			rmSync(sourcePath, { force: true });
+		}
+	});
+
+	test('invalidates an in-flight preview when its workspace folder is removed', async () => {
+		const source = 'value = 1\n';
+		const sourcePath = path.join(workspaceRoot, 'removed-preview.py');
+		writeFileSync(sourcePath, source, 'utf8');
+		let notifyDiffOpen: (() => void) | undefined;
+		let completeDiffOpen: (() => void) | undefined;
+		const diffOpening = new Promise<void>(resolve => {
+			notifyDiffOpen = resolve;
+		});
+		const diffGate = new Promise<void>(resolve => {
+			completeDiffOpen = resolve;
+		});
+		const manager = new RemediationPreviewManager(() => {
+			notifyDiffOpen?.();
+			return diffGate;
+		});
+		try {
+			const opening = manager.open(
+				workspaceRoot,
+				previewFinding(source, 'value = 2\n', 'removed-preview.py')
+			);
+			await diffOpening;
+			manager.invalidateWorkspaceRoot(workspaceRoot);
+			completeDiffOpen?.();
+			await assert.rejects(opening, /workspace changed while this proposal was opening/i);
+			assert.strictEqual(manager.getActivePreviewId(), undefined);
+			assert.deepStrictEqual(manager.getApprovedProposals(), []);
+
+			manager.reset();
+			const approved = await manager.open(
+				workspaceRoot,
+				previewFinding(source, 'value = 3\n', 'removed-preview.py')
+			);
+			assert.strictEqual(await manager.keep(approved.id), 'approved');
+			manager.invalidateWorkspaceRoot(workspaceRoot);
+			assert.strictEqual(await manager.apply(approved.id), 'rejected');
+			assert.deepStrictEqual(manager.getApprovedProposals(), []);
+		} finally {
+			manager.dispose();
+			rmSync(sourcePath, { force: true });
+		}
+	});
+
+	test('rejects traversal, mismatched source files, and guidance-only proposals', async () => {
+		const source = 'value = 1\n';
+		const sourcePath = path.join(workspaceRoot, 'safe-preview.py');
+		const otherPath = path.join(workspaceRoot, 'other.py');
+		writeFileSync(sourcePath, source, 'utf8');
+		writeFileSync(otherPath, source, 'utf8');
+		const manager = new RemediationPreviewManager(() => Promise.resolve(undefined));
+		try {
+			await assert.rejects(
+				manager.open(
+					workspaceRoot,
+					previewFinding(source, 'value = 2\n', `..${path.sep}outside.py`)
+				),
+				RemediationPreviewError
+			);
+			await assert.rejects(
+				manager.open(
+					workspaceRoot,
+					previewFinding(source, 'value = 2\n', 'safe-preview.py', 'other.py')
+				),
+				RemediationPreviewError
+			);
+			const guidanceOnly = previewFinding(source, 'value = 2\n');
+			delete guidanceOnly.remediation_advice?.proposal?.source_preview;
+			if (guidanceOnly.remediation_advice) {
+				guidanceOnly.remediation_advice.template = {
+					language: 'python',
+					code: 'secure_call(value)',
+					assumptions: ['Generic example only'],
+				};
+			}
+			await assert.rejects(
+				manager.open(workspaceRoot, guidanceOnly),
+				/No explicit source-specific edit/
+			);
+			await assert.rejects(
+				manager.open(
+					workspaceRoot,
+					previewFinding(
+						'value = 1\n',
+						'value = 2\nother = 3\n',
+						'safe-preview.py'
+					)
+				),
+				/single-line source edit/
+			);
+			const twoLineSource = 'value = 1\nother = 1\n';
+			writeFileSync(sourcePath, twoLineSource, 'utf8');
+			await assert.rejects(
+				manager.open(
+					workspaceRoot,
+					previewFinding(
+						twoLineSource,
+						'value = 2\nother = 2\n',
+						'safe-preview.py'
+					)
+				),
+				/ambiguous or changes more than the finding line/
+			);
+		} finally {
+			manager.dispose();
+			rmSync(sourcePath, { force: true });
+			rmSync(otherPath, { force: true });
+		}
+	});
+
+	test('redacts secret-shaped remediation context and clears disposed previews', async () => {
+		const source = 'value = 1\n';
+		const sourcePath = path.join(workspaceRoot, 'secret-preview.py');
+		writeFileSync(sourcePath, source, 'utf8');
+		const finding = previewFinding(source, 'value = 2\n', 'secret-preview.py');
+		finding.remediation_advice!.explanation.detected = 'api_key = "never-display-this-secret"';
+		const context = formatPreviewContext(finding).join('\n');
+		assert.doesNotMatch(context, /never-display-this-secret/);
+		assert.match(context, /<redacted>/);
+
+		const manager = new RemediationPreviewManager(() => Promise.resolve(undefined));
+		try {
+			const embeddedSecret = 'api_key = "never-display-this-secret"\nvalue = 1\n';
+			const secretPath = path.join(workspaceRoot, 'embedded-secret.py');
+			writeFileSync(secretPath, embeddedSecret, 'utf8');
+			await assert.rejects(
+				manager.open(
+					workspaceRoot,
+					previewFinding(
+						embeddedSecret,
+						'api_key = "never-display-this-secret"\nvalue = 2\n',
+						'embedded-secret.py'
+					)
+				),
+				error => {
+					assert.ok(error instanceof RemediationPreviewError);
+					assert.doesNotMatch(error.message, /never-display-this-secret/);
+					return true;
+				}
+			);
+			rmSync(secretPath, { force: true });
+
+			const preview = await manager.open(workspaceRoot, finding);
+			manager.dispose();
+			assert.strictEqual(manager.getStatus(preview.id), undefined);
+			await assert.rejects(
+				manager.open(workspaceRoot, finding),
+				RemediationPreviewError
+			);
+			assert.strictEqual(readFileSync(sourcePath, 'utf8'), source);
+		} finally {
+			manager.dispose();
+			rmSync(sourcePath, { force: true });
+		}
 	});
 
 	test('rejects a missing workspace and requests selection for ambiguous roots', () => {
@@ -145,6 +696,14 @@ suite('CryptoGuard extension audit integration', () => {
 		assert.strictEqual(resolveFindingSourcePath(workspaceRoot, '..\\outside.py'), undefined);
 		assert.strictEqual(resolveFindingSourcePath(workspaceRoot, extensionRoot), undefined);
 		assert.strictEqual(resolveFindingSourcePath(workspaceRoot, ''), undefined);
+		assert.strictEqual(
+			isWithinWorkspaceRoot(workspaceRoot, path.join(workspaceRoot, 'inside.py')),
+			true
+		);
+		assert.strictEqual(
+			isWithinWorkspaceRoot(workspaceRoot, path.resolve(workspaceRoot, '..', 'outside.py')),
+			false
+		);
 	});
 
 	test('keeps malformed source lines as unavailable locations without losing findings', () => {
@@ -462,6 +1021,87 @@ suite('CryptoGuard extension audit integration', () => {
 		assert.match(report, /Dynamic execution is unavailable/);
 	});
 
+	test('parses explicit source-edit proposals and rejects mixed snapshot/edit contracts', () => {
+		const source = 'value = 1\n';
+		const finding = previewFinding(source, 'value = 2\n', 'app.py');
+		const proposal = finding.remediation_advice?.proposal;
+		assert.ok(proposal);
+		delete proposal.source_preview;
+		proposal.source_edit = {
+			proposal_id: 'proposal-unique-001',
+			rule_id: 'CG002',
+			file_path: 'app.py',
+			original_sha256: createHash('sha256').update(source).digest('hex'),
+			line: 1,
+			expected_text: 'value = 1',
+			replacement: 'value = 2',
+		};
+		const parsed = parseAuditOutput(JSON.stringify(auditFixture([finding])));
+		assert.deepStrictEqual(
+			parsed.static_analysis.findings[0].remediation_advice?.proposal?.source_edit,
+			proposal.source_edit
+		);
+
+		proposal.source_preview = {
+			file_path: 'app.py',
+			original_sha256: createHash('sha256').update(source).digest('hex'),
+			proposed_source: 'value = 2\n',
+		};
+		assert.throws(
+			() => parseAuditOutput(JSON.stringify(auditFixture([finding]))),
+			InvalidAuditOutputError
+		);
+	});
+
+	test('classifies disappeared, changed, and persistent findings after a rescan', () => {
+		const previous = findingFixture('static', {
+			rule_id: 'CG002',
+			file_path: 'crypto.py',
+			line: 7,
+			evidence: 'AES ECB mode observed.',
+		});
+		const changed = {
+			...previous,
+			line: 8,
+			evidence: 'AES ECB configuration remains.',
+		};
+		assert.strictEqual(classifyFindingRescan(previous, []), 'disappeared');
+		assert.strictEqual(classifyFindingRescan(previous, [changed]), 'changed');
+		assert.strictEqual(classifyFindingRescan(previous, [previous]), 'remains');
+		assert.strictEqual(
+			classifyFindingRescan(previous, [
+				{ ...previous, rule_id: 'CG003', file_path: 'crypto.py' },
+			]),
+			'disappeared'
+		);
+	});
+
+	test('runs one post-application rescan and treats missing results as incomplete', async () => {
+		const previous = findingFixture('static', {
+			rule_id: 'CG002',
+			file_path: 'crypto.py',
+			line: 7,
+			evidence: 'AES ECB mode observed.',
+		});
+		let scanCalls = 0;
+		const status = await rescanAfterRemediation(previous, async () => {
+			scanCalls += 1;
+			return [];
+		});
+		assert.strictEqual(status, 'disappeared');
+		assert.strictEqual(scanCalls, 1);
+		assert.strictEqual(
+			await rescanAfterRemediation(previous, async () => undefined),
+			'incomplete'
+		);
+		await assert.rejects(
+			rescanAfterRemediation(previous, async () => {
+				throw new Error('audit cancelled');
+			}),
+			/audit cancelled/
+		);
+	});
+
 	test('formats runtime-only and mixed schema fixtures without merging evidence sources', () => {
 		const runtimeOnly = runtimeFixture([]);
 		const runtimeResult = parseAuditOutput(JSON.stringify(runtimeOnly));
@@ -696,6 +1336,74 @@ function findingFixture(
 		...overrides,
 		evidence_source: source,
 	};
+}
+
+function previewFinding(
+	source: string,
+	proposed: string,
+	findingPath = 'preview.py',
+	proposalPath = findingPath
+): AuditFindingReport {
+	return findingFixture('static', {
+		file_path: findingPath,
+		line: 1,
+		remediation_advice: {
+			status: 'supported',
+			applicability: 'context_dependent',
+			recommendation_confidence: 'high',
+			explanation: {
+				detected: 'A source-specific finding was detected.',
+				risk: 'The current source may be unsafe.',
+				cryptographic_context: 'The finding concerns a cryptographic operation.',
+				why_correction_helps: 'The proposal changes the identified operation.',
+			},
+			recommendation: 'Review the proposed source change.',
+			template: null,
+			limitations: ['Manual review is still required.'],
+			proposal: {
+				status: 'display_only',
+				applied: false,
+				correction: 'Review the proposed source change.',
+				why_it_addresses_finding: 'It changes the identified source operation.',
+				required_imports: [],
+				assumptions: ['The application context is reviewed.'],
+				library_api_compatibility: 'Explicit source-specific proposal.',
+				migration_considerations: ['Review data compatibility.'],
+				manual_decisions: ['Validate application-specific behavior.'],
+				properties_preserved: ['Finding provenance'],
+				source_preview: {
+					file_path: proposalPath,
+					original_sha256: createHash('sha256').update(source).digest('hex'),
+					proposed_source: proposed,
+				},
+			},
+			validation: {
+				status: 'passed',
+				checks: ['Proposal structure validated.'],
+				limitations: ['Static validation does not establish security.'],
+				fips203_requirement_ids: [],
+				fips203_references: [],
+			},
+		},
+	});
+}
+
+function runPythonBridge(root: string): EngineAuditReport {
+	const result = spawnSync(
+		'python',
+		['-m', 'engine.extension_bridge', '--workspace', root],
+		{
+			cwd: path.resolve(__dirname, '../../'),
+			encoding: 'utf8',
+			timeout: 60_000,
+			windowsHide: true,
+		}
+	);
+	if (result.error) {
+		throw result.error;
+	}
+	assert.strictEqual(result.status, 0, result.stderr);
+	return parseAuditOutput(result.stdout);
 }
 
 function eventFixture(

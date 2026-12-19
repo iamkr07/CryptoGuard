@@ -51,12 +51,15 @@ engine/
   project_scanner.py         Recursive Python project scanner and CLI
   extension_bridge.py        JSON bridge used by the VS Code extension
   remediation.py             Finding-linked explanations and recommendations
+  source_edit.py             Strict source-bound edit generation for CG008
   test_scanner.py            Scanner rule regression tests
   test_project_scanner.py    Project-scanner regression tests
   test_remediation.py        Remediation mapping and safety tests
+  test_source_edit.py        Source-edit eligibility and rejection tests
 src/
   extension.ts               VS Code workspace-audit command
   audit.ts                   Python bridge and report validation/rendering
+  remediationPreview.ts      Safe native diff preview and in-memory approval
   test/
     extension.test.ts        Extension integration tests
 .vscode/                     VS Code launch, task, settings, recommendations
@@ -180,7 +183,74 @@ imports and API calls, Python syntax, likely secret-shaped assignments, and
 preservation of the original finding and FIPS 203 references. It does not
 execute templates or project code, and syntax or structural validation does
 not prove cryptographic correctness, security, or production readiness. The
-extension never applies recommendations to source files.
+extension does not apply display-only recommendations; only a validated,
+source-bound proposal can be approved and applied through the separate workflow.
+
+## Interactive remediation preview
+
+The VS Code extension provides `CryptoGuard: Preview Remediation`,
+`CryptoGuard: Keep Remediation Proposal`, and
+`CryptoGuard: Undo / Reject Remediation Proposal`, and
+`CryptoGuard: Apply Approved Remediation Proposal`. Preview accepts only an
+explicit `source_edit` from the bridge or a source-specific before/after
+snapshot that differs on exactly one existing finding line. The extension
+converts that exact line into an expected-text/replacement edit; it does not
+derive a patch from prose or a generic template. Added/deleted lines,
+multi-line changes, imports, ambiguous paths, and edits outside the finding
+line remain unsupported. The original source SHA-256 and exact line text must
+match before preview and again before application.
+
+Keep is an in-memory approval bound to the proposal ID, finding identity,
+workspace-relative path, source hash, expected text, replacement, and FIPS
+metadata. Apply is a separate explicit command. It refuses dirty editor
+buffers and non-writable files, uses VS Code document edits and save, verifies
+the resulting file, and consumes each proposal at most once. If a save fails,
+rollback is attempted only while the editor still exactly matches the
+attempted result and the file is either unchanged or exactly that result;
+otherwise CryptoGuard leaves intervening changes untouched and reports that
+the outcome needs manual inspection. New audits, workspace removal, and
+extension disposal invalidate approvals.
+
+After a successful save, CryptoGuard audits the same workspace folder using
+the existing cancellable progress workflow. It reports whether the original
+finding disappeared, changed, or remains, and displays the complete rescan
+report. A failed or cancelled rescan is explicitly incomplete. Finding
+disappearance is not proof of security or FIPS compliance, and no further
+proposal is applied automatically.
+
+### Generated source edits
+
+The bridge currently generates one narrowly supported transformation for
+**CG008**: a direct `random.getrandbits(k)` call can become
+`secrets.randbits(k)` when the source has explicit, prior, unaliased imports
+of both standard-library modules, a positive integer-literal bit count, and
+one unambiguous module-scope assignment on the finding line. The bridge
+re-audits the current source, binds the proposal to its SHA-256 and exact
+source line, parses the resulting Python without executing it, and verifies
+that the AST differs only in the called module and function name. Both APIs
+return an integer with the requested number of bits, so the value type and
+bit-count argument are retained. `secrets.randbits` requires Python 3.6+;
+the target runtime is not detected, so compatibility remains an explicit
+assumption.
+
+CG008 findings for `random.random`, `randint`, `randrange`, `choice`, aliased
+or directly imported APIs, dynamic bit counts, ambiguous or nested calls,
+shadowed module names, stale evidence, secret-bearing lines, or FIPS 203-linked
+randomness remain manual-review-only. Possible ML-KEM/FIPS 203 source markers
+with missing or incomplete finding metadata are also held for manual review.
+The bridge does not add imports or rewrite call arguments. **All other rules**,
+including hash/cipher substitutions,
+key and IV handling, password/KDF changes, RSA/ECC, and ML-KEM, remain
+manual-review-only because the available evidence does not establish a
+behavior-preserving change and its protocol, lifecycle, authentication, or
+validation requirements.
+
+The existing native diff, Keep, Apply, and same-workspace rescan workflow is
+used unchanged. Passing source, AST, hash, and secret checks establishes only
+that a narrow edit matches the audited snapshot and has the expected syntax
+shape. It does not prove runtime module resolution, application-level
+correctness, cryptographic security, or FIPS validation. A successful rescan
+is evidence about scanner findings only, not proof of security.
 
 ## Current limitations
 
@@ -189,6 +259,9 @@ extension never applies recommendations to source files.
 - Alias and data-flow tracking is intentionally limited; unsupported APIs and
   unresolved dynamic parameters may not be reported.
 - Some rules are context-sensitive heuristics and require human review.
+- Automatic source editing is limited to the explicit `CG008`
+  `random.getrandbits(k)` case above; all other source fixes require manual
+  review. The bridge does not infer import insertions or dynamic arguments.
 - The project scanner currently scans Python files only.
 - The VS Code extension scans Python files only, and the engine remains a
   heuristic static analyzer rather than a complete cryptographic audit.
@@ -200,6 +273,7 @@ extension never applies recommendations to source files.
 
 Potential future work includes expanding the set of individually validated
 library/version-specific templates and user-directed remediation workflows.
-Interactive diffs, approval, and source modification remain reserved for
-Phase 7. ML-KEM/FIPS 203 recommendations remain implementation guidance and
-do not establish validation or compliance.
+Any additional automatic transformation requires its own context proof,
+semantic-equivalence tests, and explicit source-edit validation. ML-KEM/FIPS
+203 recommendations remain implementation guidance and do not establish
+validation or compliance.

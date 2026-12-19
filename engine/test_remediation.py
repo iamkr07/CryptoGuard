@@ -242,6 +242,26 @@ class RemediationTests(unittest.TestCase):
         self.assertEqual(advice["validation"]["status"], "passed")
         compile(advice["template"]["code"], "<remediation-template>", "exec")
 
+    def test_getrandbits_recommendation_preserves_integer_api_semantics(self):
+        advice = recommend_finding({
+            "rule_id": "CG008",
+            "title": "Insecure random source",
+            "api": "random.getrandbits",
+            "fips203_requirement_ids": [],
+        })
+
+        self.assertIn("secrets.randbits(bit_count)", advice["template"]["code"])
+        self.assertIn("Use secrets.randbits(k)", advice["recommendation"])
+        self.assertIn("returns an int", advice["explanation"]["cryptographic_context"])
+        self.assertEqual(advice["template"]["required_api_calls"], [
+            "secrets.randbits",
+        ])
+        self.assertIn(
+            "result remains an int",
+            " ".join(advice["template"]["properties_preserved"]),
+        )
+        self.assertEqual(advice["validation"]["status"], "passed")
+
     def test_library_specific_template_is_valid_python_without_execution(self):
         advice = recommend_finding({
             "rule_id": "CG002",

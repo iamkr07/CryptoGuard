@@ -1,3 +1,4 @@
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -133,6 +134,106 @@ class ExtensionBridgeTests(unittest.TestCase):
             gcm_finding["remediation_advice"]["template"]["code"],
         )
         self.assertFalse(payload["dynamic_analysis"]["execution_occurred"])
+
+    def test_bridge_generates_source_bound_getrandbits_edit_and_rescan_clears_finding(self):
+        source = (
+            "import random\n"
+            "import secrets\n"
+            "key = random.getrandbits(256)\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_path = root / "crypto.py"
+            source_path.write_text(source, encoding="utf-8")
+            source_snapshot = source_path.read_bytes()
+
+            payload = build_payload(root)
+
+            self.assertEqual(source_path.read_text(encoding="utf-8"), source)
+            finding = next(
+                item for item in payload["static_analysis"]["findings"]
+                if item.get("rule_id") == "CG008"
+            )
+            advice = finding["remediation_advice"]
+            edit = advice["proposal"]["source_edit"]
+            self.assertEqual(advice["status"], "supported")
+            self.assertEqual(advice["validation"]["status"], "passed")
+            self.assertEqual(edit["rule_id"], finding["rule_id"])
+            self.assertEqual(edit["file_path"], finding["file_path"])
+            self.assertEqual(edit["line"], finding["line"])
+            self.assertEqual(edit["original_sha256"], hashlib.sha256(
+                source_snapshot
+            ).hexdigest())
+            self.assertEqual(
+                edit["expected_text"],
+                "key = random.getrandbits(256)",
+            )
+            self.assertEqual(
+                edit["replacement"],
+                "key = secrets.randbits(256)",
+            )
+
+            updated_source = source.replace(
+                edit["expected_text"],
+                edit["replacement"],
+                1,
+            )
+            source_path.write_text(updated_source, encoding="utf-8")
+            rescanned = build_payload(root)
+
+        self.assertFalse(any(
+            item.get("rule_id") == "CG008"
+            for item in rescanned["static_analysis"]["findings"]
+        ))
+
+    def test_bridge_keeps_unsupported_cg008_context_manual_review_only(self):
+        source = (
+            "import random\n"
+            "key = random.getrandbits(256)\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "crypto.py").write_text(source, encoding="utf-8")
+
+            payload = build_payload(root)
+
+        finding = next(
+            item for item in payload["static_analysis"]["findings"]
+            if item.get("rule_id") == "CG008"
+        )
+        proposal = finding["remediation_advice"]["proposal"]
+        self.assertNotIn("source_edit", proposal)
+        self.assertTrue(any(
+            "explicit module-level" in decision
+            for decision in proposal["manual_decisions"]
+        ))
+
+    def test_bridge_preserves_fips_metadata_without_generating_mlkem_edits(self):
+        source = (
+            "import mlkem\n"
+            "import random as rng\n"
+            "ciphertext, shared_secret = mlkem.encaps(\n"
+            "    public_key, m=rng.getrandbits(256)\n"
+            ")\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "mlkem_usage.py").write_text(source, encoding="utf-8")
+
+            payload = build_payload(root)
+
+        finding = next(
+            item for item in payload["static_analysis"]["findings"]
+            if item.get("rule_id") == "CG008"
+        )
+        advice = finding["remediation_advice"]
+        self.assertIn("F203-RNG-001", finding["fips203_requirement_ids"])
+        self.assertNotIn("source_edit", advice["proposal"])
+        self.assertEqual(advice["proposal"]["status"], "manual_review")
+        self.assertIn(
+            "F203-RNG-001",
+            advice["validation"]["fips203_requirement_ids"],
+        )
 
     def test_build_payload_reports_per_file_progress_without_changing_provenance(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

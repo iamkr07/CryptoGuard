@@ -26,7 +26,6 @@ _REMEDIATION_TEMPLATES = {
             "random.randint",
             "random.randrange",
             "random.choice",
-            "random.getrandbits",
         ],
         "required_api_calls": ["secrets.token_bytes"],
         "properties_preserved": ["Security-sensitive random bytes from secrets"],
@@ -41,6 +40,37 @@ _REMEDIATION_TEMPLATES = {
         "manual_decisions": [
             "Confirm that the value is security-sensitive and that 32 bytes "
             "matches the consuming API's requirements."
+        ],
+    },
+    "python_secure_randbits": {
+        "language": "python",
+        "code": "import secrets\n\nrandom_value = secrets.randbits(bit_count)",
+        "assumptions": [
+            "bit_count is the same positive integer passed to random.getrandbits.",
+            "The surrounding code expects an int rather than a bytes value.",
+            "This standard-library API does not establish FIPS validation.",
+        ],
+        "required_imports": ["secrets"],
+        "compatible_rule_ids": ["CG008"],
+        "compatible_modes": [],
+        "compatible_apis": ["random.getrandbits"],
+        "required_api_calls": ["secrets.randbits"],
+        "properties_preserved": [
+            "The result remains an int with the requested number of random bits.",
+            "The original bit-count argument is preserved.",
+        ],
+        "compatibility": (
+            "Python 3.6+ standard-library secrets.randbits API. The target "
+            "Python version is not detected. An automatic source edit "
+            "requires an explicit, unshadowed secrets import; this example "
+            "does not add one."
+        ),
+        "migration_considerations": [
+            "The generated edit changes only the random source and leaves the integer bit count unchanged.",
+            "Review downstream serialization and application protocol requirements.",
+        ],
+        "manual_decisions": [
+            "Confirm that the consuming code expects an integer and that the bit count is appropriate.",
         ],
     },
     "pycryptodome_aes_gcm": {
@@ -581,26 +611,60 @@ def _recommend_finding(finding):
                     "The FIPS 203 requirement identifiers remain attached to the original finding.",
                 ),
             )
+        if api == "random.getrandbits":
+            context = (
+                "The finding identifies random.getrandbits(k), which returns "
+                "an int. secrets.randbits(k) has the same result type and "
+                "bit-count contract, but requires Python 3.6+ and is not a "
+                "claim of FIPS-approved randomness."
+            )
+            correction = (
+                "Changing only the random source to secrets.randbits while "
+                "preserving k retains the integer result and requested bit "
+                "width."
+            )
+            recommendation = (
+                "Use secrets.randbits(k) in place of random.getrandbits(k) "
+                "only when the target supports Python 3.6+, the standard-"
+                "library secrets module is not shadowed, and FIPS 203 "
+                "requirements do not apply."
+            )
+        else:
+            context = (
+                "For ordinary application secrets use Python's secrets "
+                "module or os.urandom; ML-KEM randomness has separate "
+                "approved-RBG and strength requirements."
+            )
+            correction = (
+                "A cryptographic random source is designed for unpredictable "
+                "security-sensitive output instead of simulation-oriented randomness."
+            )
+            recommendation = (
+                existing_remediation
+                or "Use secrets or os.urandom for security-sensitive values."
+            )
         return _recommendation(
             "supported", "context_dependent", "high", detected,
             "Python's general-purpose random generator is not designed to "
             "provide cryptographic unpredictability for keys, nonces, or tokens.",
-            "For ordinary application secrets use Python's secrets module "
-            "or os.urandom; ML-KEM randomness has separate approved-RBG "
-            "and strength requirements.",
-            "A cryptographic random source is designed for unpredictable "
-            "security-sensitive output instead of simulation-oriented randomness.",
-            existing_remediation or
-            "Use secrets or os.urandom for security-sensitive values.",
+            context,
+            correction,
+            recommendation,
             template=(
-                 _REMEDIATION_TEMPLATES["python_secure_random"]
-                 if (
-                     not has_fips_context
-                     and api in _REMEDIATION_TEMPLATES[
-                         "python_secure_random"
-                     ]["compatible_apis"]
-                 )
-                 else None
+                _REMEDIATION_TEMPLATES[
+                    "python_secure_randbits"
+                    if api == "random.getrandbits"
+                    else "python_secure_random"
+                ]
+                if (
+                    not has_fips_context
+                    and api in _REMEDIATION_TEMPLATES[
+                        "python_secure_randbits"
+                        if api == "random.getrandbits"
+                        else "python_secure_random"
+                    ]["compatible_apis"]
+                )
+                else None
             ),
              limitations=(
                  "A code example is omitted unless the insecure random API is identified.",

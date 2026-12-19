@@ -84,6 +84,24 @@ export interface RemediationProposalReport {
 	migration_considerations: string[];
 	manual_decisions: string[];
 	properties_preserved: string[];
+	source_preview?: RemediationSourcePreview;
+	source_edit?: RemediationSourceEdit;
+}
+
+export interface RemediationSourcePreview {
+	file_path: string;
+	original_sha256: string;
+	proposed_source: string;
+}
+
+export interface RemediationSourceEdit {
+	proposal_id: string;
+	rule_id: string;
+	file_path: string;
+	original_sha256: string;
+	line: number;
+	expected_text: string;
+	replacement: string;
 }
 
 export interface RemediationValidationReport {
@@ -532,7 +550,7 @@ function parseRemediationProposal(value: unknown): RemediationProposalReport {
 	) {
 		throw new InvalidAuditOutputError();
 	}
-	return {
+	const proposal: RemediationProposalReport = {
 		status: value.status as RemediationProposalReport['status'],
 		applied: false,
 		correction: value.correction,
@@ -544,6 +562,60 @@ function parseRemediationProposal(value: unknown): RemediationProposalReport {
 		manual_decisions: [...value.manual_decisions as string[]],
 		properties_preserved: [...value.properties_preserved as string[]],
 	};
+	if (value.source_preview !== undefined) {
+		if (!isRecord(value.source_preview) ||
+			typeof value.source_preview.file_path !== 'string' ||
+			!value.source_preview.file_path.trim() ||
+			typeof value.source_preview.original_sha256 !== 'string' ||
+			!/^[a-fA-F0-9]{64}$/.test(value.source_preview.original_sha256) ||
+			typeof value.source_preview.proposed_source !== 'string' ||
+			value.source_preview.proposed_source.includes('\0') ||
+			Buffer.byteLength(value.source_preview.proposed_source, 'utf8') > 2 * 1024 * 1024) {
+			throw new InvalidAuditOutputError();
+		}
+		proposal.source_preview = {
+			file_path: value.source_preview.file_path,
+			original_sha256: value.source_preview.original_sha256.toLowerCase(),
+			proposed_source: value.source_preview.proposed_source,
+		};
+	}
+	if (value.source_edit !== undefined) {
+		const edit = value.source_edit;
+		if (
+			!isRecord(edit) ||
+			typeof edit.proposal_id !== 'string' ||
+			!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(edit.proposal_id) ||
+			typeof edit.rule_id !== 'string' ||
+			!/^[A-Za-z0-9_-]{1,32}$/.test(edit.rule_id) ||
+			typeof edit.file_path !== 'string' ||
+			!edit.file_path.trim() ||
+			typeof edit.original_sha256 !== 'string' ||
+			!/^[a-fA-F0-9]{64}$/.test(edit.original_sha256) ||
+			!Number.isInteger(edit.line) ||
+			(edit.line as number) < 1 ||
+			typeof edit.expected_text !== 'string' ||
+			!edit.expected_text ||
+			Buffer.byteLength(edit.expected_text, 'utf8') > 2 * 1024 * 1024 ||
+			/[\r\n\0]/.test(edit.expected_text) ||
+			typeof edit.replacement !== 'string' ||
+			!edit.replacement ||
+			Buffer.byteLength(edit.replacement, 'utf8') > 2 * 1024 * 1024 ||
+			/[\r\n\0]/.test(edit.replacement) ||
+			value.source_preview !== undefined
+		) {
+			throw new InvalidAuditOutputError();
+		}
+		proposal.source_edit = {
+			proposal_id: edit.proposal_id,
+			rule_id: edit.rule_id,
+			file_path: edit.file_path,
+			original_sha256: edit.original_sha256.toLowerCase(),
+			line: edit.line as number,
+			expected_text: edit.expected_text,
+			replacement: edit.replacement,
+		};
+	}
+	return proposal;
 }
 
 function parseRemediationValidation(value: unknown): RemediationValidationReport {

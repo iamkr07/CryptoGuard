@@ -12,7 +12,11 @@
   "activationEvents": [
     "onCommand:cryptoguard.auditWorkspace",
     "onCommand:cryptoguard.navigateToFinding",
-    "onCommand:cryptoguard.filterFindingsBySeverity"
+    "onCommand:cryptoguard.filterFindingsBySeverity",
+    "onCommand:cryptoguard.previewRemediation",
+    "onCommand:cryptoguard.keepRemediationPreview",
+    "onCommand:cryptoguard.rejectRemediationPreview",
+    "onCommand:cryptoguard.applyRemediationPreview"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -28,6 +32,22 @@
       {
         "command": "cryptoguard.filterFindingsBySeverity",
         "title": "CryptoGuard: Filter Findings by Severity"
+      },
+      {
+        "command": "cryptoguard.previewRemediation",
+        "title": "CryptoGuard: Preview Remediation"
+      },
+      {
+        "command": "cryptoguard.keepRemediationPreview",
+        "title": "CryptoGuard: Keep Remediation Proposal"
+      },
+      {
+        "command": "cryptoguard.rejectRemediationPreview",
+        "title": "CryptoGuard: Undo / Reject Remediation Proposal"
+      },
+      {
+        "command": "cryptoguard.applyRemediationPreview",
+        "title": "CryptoGuard: Apply Approved Remediation Proposal"
       }
     ],
     "configuration": {
