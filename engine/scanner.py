@@ -218,6 +218,7 @@ def scan_code(source_code):
         }]
 
     assignments = get_assignments(tree)
+    import_bindings = get_import_bindings(tree)
 
     # --------------------------------------------------------
     # CG001 - HARDCODED PASSWORD DETECTION
@@ -265,6 +266,12 @@ def scan_code(source_code):
 
     for node in aes_calls:
         mode = get_aes_mode(node)
+        resolved_api = resolve_imported_name(node.func, import_bindings)
+        api = (
+            resolved_api
+            if resolved_api == "Crypto.Cipher.AES.new"
+            else None
+        )
 
         # ====================================================
         # AES-ECB
@@ -276,6 +283,9 @@ def scan_code(source_code):
                 "issue": "Insecure AES-ECB mode detected",
                 "severity": "HIGH",
                 "line": node.lineno,
+                "mode": "ECB",
+                "api": api,
+                "evidence": "AES.MODE_ECB encryption mode was detected.",
                 "recommendation": (
                     "Avoid ECB mode. Use an authenticated encryption "
                     "mode such as AES-GCM."
@@ -391,6 +401,8 @@ def scan_code(source_code):
                 "issue": "AES-CBC security configuration review",
                 "severity": severity,
                 "line": node.lineno,
+                "mode": "CBC",
+                "api": api,
 
                 "iv_details": iv_details,
                 "iv_reused": None,
@@ -409,6 +421,7 @@ def scan_code(source_code):
                 "verification_before_decryption": verification_before_decryption,
 
                 "review_points": review_points,
+                "evidence": "; ".join(review_points),
 
                 "recommendation": (
                     "Use a fresh unpredictable 16-byte IV for each encryption. "
@@ -513,6 +526,8 @@ def scan_code(source_code):
                 "issue": "AES-GCM security configuration review",
                 "severity": "HIGH" if nonce_reused else "MEDIUM",
                 "line": node.lineno,
+                "mode": "GCM",
+                "api": api,
 
                 "nonce_details": nonce_details,
                 "same_nonce_variable_reused": nonce_reused,
@@ -523,6 +538,7 @@ def scan_code(source_code):
                 "decryption_authentication_observed": decryption_auth,
 
                 "review_points": review_points,
+                "evidence": "; ".join(review_points),
 
                 "recommendation": (
                     "Never reuse a nonce with the same key. Use "
@@ -1036,7 +1052,14 @@ def find_rsa_ecc_misuse_findings(tree):
     findings = []
     finding_keys = set()
 
-    def add_finding(call, issue, evidence, recommendation, severity="HIGH"):
+    def add_finding(
+        call,
+        issue,
+        evidence,
+        recommendation,
+        severity="HIGH",
+        api=None,
+    ):
         key = (call.lineno, issue)
         if key in finding_keys:
             return
@@ -1333,19 +1356,29 @@ def find_api_misuse_findings(tree):
     findings = []
     finding_keys = set()
 
-    def add_finding(call, issue, evidence, recommendation, severity="HIGH"):
+    def add_finding(
+        call,
+        issue,
+        evidence,
+        recommendation,
+        severity="HIGH",
+        api=None,
+    ):
         key = (call.lineno, issue)
         if key in finding_keys:
             return
         finding_keys.add(key)
-        findings.append({
+        finding = {
             "rule_id": "CG016",
             "issue": issue,
             "severity": severity,
             "line": call.lineno,
             "evidence": evidence,
             "recommendation": recommendation,
-        })
+        }
+        if api:
+            finding["api"] = api
+        findings.append(finding)
 
     gcm_cipher_names = set()
     for call in calls:
@@ -1390,6 +1423,7 @@ def find_api_misuse_findings(tree):
                         "Authenticate AES-GCM ciphertext with the 16-byte "
                         "MAC tag using decrypt_and_verify(...) or pass the "
                         "tag and verify it before accepting plaintext.",
+                        api="Crypto.Cipher.AES.new",
                     )
 
     for node in ast.walk(tree):
@@ -1464,6 +1498,7 @@ def find_api_misuse_findings(tree):
                 "Use a policy-approved PBKDF2 iteration count of at least "
                 "100000 for password derivation and benchmark the value "
                 "for the target environment.",
+                api=imported_name,
             )
 
     unique = {}
@@ -2298,6 +2333,7 @@ def find_insecure_random_findings(source_code, tree):
             "issue": "Cryptographic material generated with non-cryptographic randomness",
             "severity": "HIGH",
             "line": call.lineno,
+            "api": api_name,
             "evidence": evidence,
             "recommendation": (
                 "Use the secrets module for security-sensitive values "
@@ -2398,6 +2434,7 @@ def find_hardcoded_aes_key_findings(tree, assignments, existing_findings):
             "issue": "Hardcoded AES cryptographic key",
             "severity": "HIGH",
             "line": literal.lineno,
+            "api": "Crypto.Cipher.AES.new",
             "evidence": (
                 f"Hardcoded {literal_type} literal ({len(value)} {unit}) "
                 f"used as an AES key {key_usage}; {call_evidence}"
@@ -2591,6 +2628,12 @@ def find_hardcoded_aes_iv_nonce_findings(
             "issue": f"Hardcoded AES {issue_parameter}",
             "severity": "MEDIUM",
             "line": literal.lineno,
+            "mode": (
+                next(iter({item[1] for item in usage["uses"]}))
+                if len({item[1] for item in usage["uses"]}) == 1
+                else None
+            ),
+            "api": "Crypto.Cipher.AES.new",
             "evidence": (
                 f"Hardcoded {literal_type} literal "
                 f"({len(value)} {unit}) used as {use_evidence}."

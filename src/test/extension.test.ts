@@ -407,6 +407,9 @@ suite('CryptoGuard extension audit integration', () => {
 
 	test('parses and displays remediation guidance while filtering by severity', () => {
 		const payload = auditFixture();
+		payload.static_analysis.findings[0].api = 'Crypto.Cipher.AES.new';
+		payload.static_analysis.findings[0].mode = 'ECB';
+		payload.static_analysis.findings[0].library_version = 'reported-version';
 		payload.static_analysis.findings[0].remediation_advice = {
 			status: 'supported',
 			applicability: 'context_dependent',
@@ -420,6 +423,25 @@ suite('CryptoGuard extension audit integration', () => {
 			recommendation: 'Migrate encryption and decryption together.',
 			template: null,
 			limitations: ['A data migration plan is needed.'],
+			proposal: {
+				status: 'display_only',
+				applied: false,
+				correction: 'Migrate encryption and decryption together.',
+				why_it_addresses_finding: 'It removes ECB pattern leakage.',
+				required_imports: [],
+				assumptions: ['Application configuration is reviewed.'],
+				library_api_compatibility: 'No library-specific code is generated.',
+				migration_considerations: ['A data migration plan is needed.'],
+				manual_decisions: ['Choose a storage format.'],
+				properties_preserved: ['Authenticated encryption'],
+			},
+			validation: {
+				status: 'not_validated',
+				checks: ['Advice structure checked.'],
+				limitations: ['No code snippet was generated.'],
+				fips203_requirement_ids: [],
+				fips203_references: [],
+			},
 		};
 		const result = parseAuditOutput(JSON.stringify(payload));
 		const report = formatAuditReport(result, 'HIGH');
@@ -431,6 +453,11 @@ suite('CryptoGuard extension audit integration', () => {
 		assert.match(report, /filtered from 2/);
 		assert.match(report, /ECB reveals repeated plaintext patterns/);
 		assert.match(report, /Migrate encryption and decryption together/);
+		assert.match(report, /Proposal: display_only; applied: no/);
+		assert.match(report, /Proposal validation: not_validated/);
+		assert.match(report, /Cryptographic API: Crypto.Cipher.AES.new; mode: ECB/);
+		assert.match(report, /Reported library version: reported-version/);
+		assert.match(report, /Intended property: Authenticated encryption/);
 		assert.doesNotMatch(report, /MLKEM001/);
 		assert.match(report, /Dynamic execution is unavailable/);
 	});

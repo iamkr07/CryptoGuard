@@ -165,9 +165,22 @@ unassessed. Dynamic execution is not enabled or invoked by this command.
 explanations and conservative recommendations. It covers the existing
 algorithm, AES configuration, randomness, hardcoded-secret, key-exposure,
 key-strength, key-reuse, password-KDF, RSA/ECC, and ML-KEM findings where
-context supports an explanation. Unsupported and ambiguous cases are labeled
-for manual review. Recommendations and templates are display-only; the
-extension never applies them to source files.
+evidence supports an explanation. AES mode, source API, password-KDF details,
+and FIPS 203 requirement identifiers are used when present; missing or
+conflicting context results in manual review rather than a guessed code sample.
+The current display-only Python examples are limited to recognized Python
+`random` APIs and explicitly identified PyCryptodome AES-GCM or
+`cryptography` AESGCM APIs. Other libraries, unknown APIs, and unreported
+package versions do not receive a library-specific code template.
+
+Each advice record identifies an unapplied proposal, its imports, assumptions,
+compatibility notes, migration considerations, and remaining manual decisions.
+The validator checks proposal structure, finding/API applicability, declared
+imports and API calls, Python syntax, likely secret-shaped assignments, and
+preservation of the original finding and FIPS 203 references. It does not
+execute templates or project code, and syntax or structural validation does
+not prove cryptographic correctness, security, or production readiness. The
+extension never applies recommendations to source files.
 
 ## Current limitations
 
@@ -185,7 +198,8 @@ extension never applies them to source files.
 
 ## Future plans
 
-Potential future work includes expanding context-aware remediation templates,
-library/version-specific applicability checks, and user-directed remediation
-workflows. ML-KEM/FIPS 203 analysis already exists; recommendations do not
-claim that a suggested source change establishes validation or compliance.
+Potential future work includes expanding the set of individually validated
+library/version-specific templates and user-directed remediation workflows.
+Interactive diffs, approval, and source modification remain reserved for
+Phase 7. ML-KEM/FIPS 203 recommendations remain implementation guidance and
+do not establish validation or compliance.

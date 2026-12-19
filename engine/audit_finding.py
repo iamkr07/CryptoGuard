@@ -96,6 +96,8 @@ class AuditFinding:
     evidence_source: Optional[str] = "static"
     finding_type: str = "observation"
     api: Optional[str] = None
+    mode: Optional[str] = None
+    library_version: Optional[str] = None
     operation: Optional[str] = None
     parameter_set: Optional[str] = None
     run_id: Optional[str] = None
@@ -350,6 +352,12 @@ def normalize_finding(record):
             assessment_status,
         ),
         api=_text(record, "api", "source_api", "api_identity"),
+        mode=_text(record, "mode", "cipher_mode"),
+        library_version=_text(
+            record,
+            "library_version",
+            "package_version",
+        ),
         operation=_text(
             record,
             "operation",

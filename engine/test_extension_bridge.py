@@ -83,7 +83,12 @@ class ExtensionBridgeTests(unittest.TestCase):
         self.assertEqual(finding["severity"], "HIGH")
         self.assertEqual(finding["file_path"], "crypto.py")
         self.assertEqual(finding["line"], 3)
-        self.assertIsNone(finding["evidence"])
+        self.assertEqual(
+            finding["evidence"],
+            "AES.MODE_ECB encryption mode was detected.",
+        )
+        self.assertEqual(finding["mode"], "ECB")
+        self.assertEqual(finding["api"], "Crypto.Cipher.AES.new")
         self.assertTrue(finding["remediation"])
         self.assertIn("confidence", finding)
         self.assertIn("assessment_status", finding)
@@ -91,6 +96,42 @@ class ExtensionBridgeTests(unittest.TestCase):
         self.assertEqual(advice["status"], "supported")
         self.assertEqual(advice["applicability"], "context_dependent")
         self.assertIn("ECB", advice["explanation"]["detected"])
+        self.assertEqual(advice["proposal"]["status"], "display_only")
+        self.assertFalse(advice["proposal"]["applied"])
+        self.assertEqual(advice["validation"]["status"], "passed")
+        self.assertFalse(payload["dynamic_analysis"]["execution_occurred"])
+
+    def test_api_aware_gcm_advice_is_validated_and_stays_static(self):
+        source = (
+            "from Crypto.Cipher import AES\n"
+            "cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)\n"
+            "cipher.encrypt_and_digest(plaintext)\n"
+            "plaintext = cipher.decrypt(ciphertext)\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_path = root / "crypto.py"
+            source_path.write_text(source, encoding="utf-8")
+
+            payload = build_payload(root)
+
+            self.assertEqual(source_path.read_text(encoding="utf-8"), source)
+
+        findings = payload["static_analysis"]["findings"]
+        gcm_finding = next(
+            item for item in findings
+            if item.get("rule_id") == "CG002" and item.get("mode") == "GCM"
+        )
+        self.assertEqual(gcm_finding["api"], "Crypto.Cipher.AES.new")
+        self.assertEqual(gcm_finding["evidence_source"], "static")
+        self.assertEqual(
+            gcm_finding["remediation_advice"]["validation"]["status"],
+            "passed",
+        )
+        self.assertIn(
+            "decrypt_and_verify",
+            gcm_finding["remediation_advice"]["template"]["code"],
+        )
         self.assertFalse(payload["dynamic_analysis"]["execution_occurred"])
 
     def test_build_payload_reports_per_file_progress_without_changing_provenance(self):

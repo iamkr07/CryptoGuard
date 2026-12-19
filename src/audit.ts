@@ -44,6 +44,8 @@ export interface AuditFindingReport {
 	finding_type: string;
 	api: string | null;
 	operation: string | null;
+	mode?: string | null;
+	library_version?: string | null;
 	parameter_set: string | null;
 	run_id: string | null;
 	observation_status: string | null;
@@ -67,6 +69,29 @@ export interface RemediationAdviceReport {
 		assumptions: string[];
 	} | null;
 	limitations: string[];
+	proposal?: RemediationProposalReport;
+	validation?: RemediationValidationReport;
+}
+
+export interface RemediationProposalReport {
+	status: 'display_only' | 'manual_review' | 'unsupported';
+	applied: false;
+	correction: string | null;
+	why_it_addresses_finding: string;
+	required_imports: string[];
+	assumptions: string[];
+	library_api_compatibility: string;
+	migration_considerations: string[];
+	manual_decisions: string[];
+	properties_preserved: string[];
+}
+
+export interface RemediationValidationReport {
+	status: 'passed' | 'not_validated' | 'invalid';
+	checks: string[];
+	limitations: string[];
+	fips203_requirement_ids: string[];
+	fips203_references: string[];
 }
 
 export interface StaticAnalysisReport {
@@ -377,6 +402,8 @@ function parseFinding(value: unknown, expectedSource: string): AuditFindingRepor
 		'assessment_status',
 		'review_status',
 		'api',
+		'mode',
+		'library_version',
 		'operation',
 		'parameter_set',
 		'run_id',
@@ -408,6 +435,8 @@ function parseFinding(value: unknown, expectedSource: string): AuditFindingRepor
 		evidence_source: expectedSource,
 		finding_type: value.finding_type,
 		api: readNullableString(value, 'api'),
+		mode: readNullableString(value, 'mode'),
+		library_version: readNullableString(value, 'library_version'),
 		operation: readNullableString(value, 'operation'),
 		parameter_set: readNullableString(value, 'parameter_set'),
 		run_id: readNullableString(value, 'run_id'),
@@ -456,7 +485,7 @@ function parseRemediationAdvice(value: unknown): RemediationAdviceReport {
 			assumptions: [...template.assumptions] as string[],
 		};
 	}
-	return {
+	const advice: RemediationAdviceReport = {
 		status: status as RemediationAdviceReport['status'],
 		applicability: applicability as RemediationAdviceReport['applicability'],
 		recommendation_confidence: confidence as RemediationAdviceReport['recommendation_confidence'],
@@ -469,6 +498,79 @@ function parseRemediationAdvice(value: unknown): RemediationAdviceReport {
 		recommendation: value.recommendation,
 		template: parsedTemplate,
 		limitations: [...value.limitations] as string[],
+	};
+	if (value.proposal !== undefined) {
+		advice.proposal = parseRemediationProposal(value.proposal);
+	}
+	if (value.validation !== undefined) {
+		advice.validation = parseRemediationValidation(value.validation);
+	}
+	return advice;
+}
+
+function parseRemediationProposal(value: unknown): RemediationProposalReport {
+	if (!isRecord(value)) {
+		throw new InvalidAuditOutputError();
+	}
+	const stringArrays = [
+		'required_imports',
+		'assumptions',
+		'migration_considerations',
+		'manual_decisions',
+		'properties_preserved',
+	] as const;
+	if (
+		!['display_only', 'manual_review', 'unsupported'].includes(String(value.status)) ||
+		value.applied !== false ||
+		!(value.correction === null || typeof value.correction === 'string') ||
+		typeof value.why_it_addresses_finding !== 'string' ||
+		typeof value.library_api_compatibility !== 'string' ||
+		!stringArrays.every(key =>
+			Array.isArray(value[key]) &&
+			(value[key] as unknown[]).every(item => typeof item === 'string')
+		)
+	) {
+		throw new InvalidAuditOutputError();
+	}
+	return {
+		status: value.status as RemediationProposalReport['status'],
+		applied: false,
+		correction: value.correction,
+		why_it_addresses_finding: value.why_it_addresses_finding,
+		required_imports: [...value.required_imports as string[]],
+		assumptions: [...value.assumptions as string[]],
+		library_api_compatibility: value.library_api_compatibility,
+		migration_considerations: [...value.migration_considerations as string[]],
+		manual_decisions: [...value.manual_decisions as string[]],
+		properties_preserved: [...value.properties_preserved as string[]],
+	};
+}
+
+function parseRemediationValidation(value: unknown): RemediationValidationReport {
+	if (!isRecord(value)) {
+		throw new InvalidAuditOutputError();
+	}
+	const stringArrays = [
+		'checks',
+		'limitations',
+		'fips203_requirement_ids',
+		'fips203_references',
+	] as const;
+	if (
+		!['passed', 'not_validated', 'invalid'].includes(String(value.status)) ||
+		!stringArrays.every(key =>
+			Array.isArray(value[key]) &&
+			(value[key] as unknown[]).every(item => typeof item === 'string')
+		)
+	) {
+		throw new InvalidAuditOutputError();
+	}
+	return {
+		status: value.status as RemediationValidationReport['status'],
+		checks: [...value.checks as string[]],
+		limitations: [...value.limitations as string[]],
+		fips203_requirement_ids: [...value.fips203_requirement_ids as string[]],
+		fips203_references: [...value.fips203_references as string[]],
 	};
 }
 
@@ -1079,6 +1181,14 @@ function formatFinding(finding: AuditFindingReport, label: string): string[] {
 	if (finding.evidence) {
 		lines.push(`    Evidence: ${singleLine(finding.evidence)}`);
 	}
+	if (finding.api || finding.mode) {
+		lines.push(
+			`    Cryptographic API: ${finding.api ?? 'not identified'}; mode: ${finding.mode ?? 'not identified'}`
+		);
+	}
+	if (finding.library_version) {
+		lines.push(`    Reported library version: ${singleLine(finding.library_version)}`);
+	}
 	if (finding.description) {
 		lines.push(`    Description: ${singleLine(finding.description)}`);
 	}
@@ -1110,6 +1220,43 @@ function formatFinding(finding: AuditFindingReport, label: string): string[] {
 			);
 			for (const assumption of advice.template.assumptions) {
 				lines.push(`      Assumption: ${singleLine(assumption)}`);
+			}
+		}
+		if (advice.proposal) {
+			lines.push(
+				`    Proposal: ${advice.proposal.status}; applied: no`,
+				`    Library/API compatibility: ${singleLine(advice.proposal.library_api_compatibility)}`
+			);
+			if (advice.proposal.correction) {
+				lines.push(
+					`    Proposed correction (not applied): ${singleLine(advice.proposal.correction)}`
+				);
+			}
+			if (advice.proposal.required_imports.length) {
+				lines.push(
+					`    Required imports: ${advice.proposal.required_imports.join(', ')}`
+				);
+			}
+			for (const assumption of advice.proposal.assumptions) {
+				lines.push(`    Proposal assumption: ${singleLine(assumption)}`);
+			}
+			for (const property of advice.proposal.properties_preserved) {
+				lines.push(`    Intended property: ${singleLine(property)}`);
+			}
+			for (const item of advice.proposal.migration_considerations) {
+				lines.push(`    Migration consideration: ${singleLine(item)}`);
+			}
+			for (const item of advice.proposal.manual_decisions) {
+				lines.push(`    Manual decision: ${singleLine(item)}`);
+			}
+		}
+		if (advice.validation) {
+			lines.push(
+				`    Proposal validation: ${advice.validation.status}`,
+				`    Validation checks: ${advice.validation.checks.join('; ') || 'None'}`
+			);
+			for (const limitation of advice.validation.limitations) {
+				lines.push(`    Validation limitation: ${singleLine(limitation)}`);
 			}
 		}
 		for (const limitation of advice.limitations) {
